@@ -276,7 +276,7 @@ impl Database {
                 config.throw_on_wal_replay_failure,
                 config.enable_checksums,
             )?),
-            observer: Default::default(),
+            observer: std::sync::RwLock::default(),
         })
     }
 
@@ -406,7 +406,7 @@ impl Database {
         match db {
             Ok(db) => Ok(Database {
                 db: UnsafeCell::new(db),
-                observer: Default::default(),
+                observer: std::sync::RwLock::default(),
             }),
             Err(_) if callback.1 => Err(Error::BeforeRecoveryFailed),
             Err(error) => Err(error.into()),
@@ -529,7 +529,7 @@ impl Database {
         match db {
             Ok(db) => Ok(Database {
                 db: UnsafeCell::new(db),
-                observer: Default::default(),
+                observer: std::sync::RwLock::default(),
             }),
             Err(error) => Err(match callback.2 {
                 Some(RecoveryCallbackFailure::AdmissionFailed) => Error::WalAdmissionFailed,
