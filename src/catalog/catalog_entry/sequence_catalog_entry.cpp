@@ -101,6 +101,12 @@ void SequenceCatalogEntry::rollbackVal(const uint64_t& usageCount, const int64_t
     sequenceData.currVal = currVal;
 }
 
+void SequenceCatalogEntry::restoreForOfflineRebuild(const SequenceData& state, bool parent) {
+    std::lock_guard lck(mtx);
+    sequenceData = state;
+    setHasParent(parent);
+}
+
 void SequenceCatalogEntry::serialize(Serializer& serializer) const {
     CatalogEntry::serialize(serializer);
     serializer.writeDebuggingInfo("usageCount");

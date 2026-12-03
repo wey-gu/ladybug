@@ -151,6 +151,16 @@ pub(crate) mod ffi {
         #[namespace = "lbug::main"]
         type Database;
 
+        type SequenceCatalogSnapshot;
+        fn equals(self: &SequenceCatalogSnapshot, other: &SequenceCatalogSnapshot) -> bool;
+        fn database_sequence_catalog(
+            database: Pin<&mut Database>,
+        ) -> Result<UniquePtr<SequenceCatalogSnapshot>>;
+        fn restore_rebuild_sequence_catalog(
+            database: Pin<&mut Database>,
+            snapshot: &SequenceCatalogSnapshot,
+        ) -> Result<()>;
+
         #[allow(clippy::fn_params_excessive_bools)]
         fn new_database(
             databasePath: StringView,
