@@ -64,12 +64,12 @@
 
 pub use connection::{Connection, PreparedStatement};
 pub use database::{
-    Database, SystemConfig, VerifiedWalPrefix, WalPrefixStopReason, WalRecoveryAction,
-    WalRecoverySnapshot,
+    Database, SequenceCatalogSnapshot, SystemConfig, VerifiedWalPrefix, WalPrefixStopReason,
+    WalRecoveryAction, WalRecoverySnapshot,
 };
 pub use error::Error;
-pub use observer::StatementObserver;
 pub use logical_type::LogicalType;
+pub use observer::StatementObserver;
 #[cfg(feature = "arrow")]
 pub use query_result::ArrowIterator;
 pub use query_result::{CSVOptions, QueryResult};

@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
+#include <utility>
 
 #include "rust/cxx.h"
 #ifdef LBUG_BUNDLED
@@ -28,6 +31,33 @@ struct VerifiedWalPrefix;
 }
 
 namespace lbug_rs {
+
+struct SequenceCatalogSnapshot {
+    struct Entry {
+        std::string name;
+        uint64_t usageCount;
+        int64_t currentValue;
+        int64_t startValue;
+        int64_t increment;
+        int64_t minValue;
+        int64_t maxValue;
+        bool cycle;
+        bool hasParent;
+        bool operator==(const Entry& other) const;
+    };
+    std::vector<Entry> entries;
+    // Include the complete native type inventory. This verifies built-in
+    // extension types without a hard-coded allowlist; unexported user types
+    // must cause refusal instead of being silently discarded.
+    std::vector<std::pair<std::string, lbug::common::LogicalType>> types;
+    bool equals(const SequenceCatalogSnapshot& other) const;
+};
+
+std::unique_ptr<SequenceCatalogSnapshot> database_sequence_catalog(lbug::main::Database& database);
+// Crate-private FFI: only the fresh-candidate constructor invokes this helper.
+void restore_rebuild_sequence_catalog(lbug::main::Database& database,
+    const SequenceCatalogSnapshot& snapshot);
+
 
 // Constructor-scoped capability; the native main FileInfo remains locked.
 struct WalRecoveryContext {

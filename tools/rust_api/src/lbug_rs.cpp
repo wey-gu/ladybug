@@ -1,12 +1,18 @@
 #include "lbug_rs.h"
 
 #include <stdexcept>
+#include <algorithm>
+#include <tuple>
 
 #include "storage/wal/malformed_wal.h"
 #ifdef LBUG_BUNDLED
 #include "common/file_system/file_info.h"
 #include "common/file_system/local_file_system.h"
 #include "main/client_context.h"
+#include "main/db_config.h"
+#include "catalog/catalog.h"
+#include "catalog/catalog_entry/sequence_catalog_entry.h"
+#include "transaction/transaction_context.h"
 #include "storage/database_header.h"
 #include "storage/storage_manager.h"
 #endif
@@ -476,4 +482,108 @@ const lbug::common::Value& recursive_rel_get_rels(const lbug::common::Value& val
     return *lbug::common::RecursiveRelVal::getRels(&val);
 }
 
+} // namespace lbug_rs
+
+namespace lbug_rs {
+bool SequenceCatalogSnapshot::Entry::operator==(const Entry& other) const {
+    return std::tie(name, usageCount, currentValue, startValue, increment, minValue, maxValue,
+               cycle, hasParent) ==
+           std::tie(other.name, other.usageCount, other.currentValue, other.startValue,
+               other.increment, other.minValue, other.maxValue, other.cycle, other.hasParent);
+}
+
+bool SequenceCatalogSnapshot::equals(const SequenceCatalogSnapshot& other) const {
+    return entries == other.entries && types == other.types;
+}
+
+std::unique_ptr<SequenceCatalogSnapshot> database_sequence_catalog(lbug::main::Database& database) {
+#ifdef LBUG_BUNDLED
+    lbug::main::ClientContext context(&database);
+    if (!context.getDBConfig()->readOnly) {
+        throw std::runtime_error("Sequence catalog snapshots require a read-only database");
+    }
+    auto txContext = lbug::transaction::TransactionContext::Get(context);
+    txContext->beginReadTransaction();
+    try {
+        if (lbug::catalog::Catalog::Get(context)->hasUnexportedRebuildObjects(
+                lbug::transaction::Transaction::Get(context))) {
+            throw std::runtime_error("Graph has unexported catalog objects; offline rebuild refuses them");
+        }
+        auto result = std::make_unique<SequenceCatalogSnapshot>();
+        result->types = lbug::catalog::Catalog::Get(context)->typesForOfflineRebuild(
+            lbug::transaction::Transaction::Get(context));
+        for (auto entry : lbug::catalog::Catalog::Get(context)->getSequenceEntries(
+                 lbug::transaction::Transaction::Get(context))) {
+            const auto data = entry->getSequenceData();
+            result->entries.push_back({entry->getName(), data.usageCount, data.currVal,
+                data.startValue, data.increment, data.minValue, data.maxValue, data.cycle,
+                entry->hasParent()});
+        }
+        std::sort(result->entries.begin(), result->entries.end(),
+            [](const auto& a, const auto& b) { return a.name < b.name; });
+        txContext->commit();
+        return result;
+    } catch (...) {
+        txContext->rollback();
+        throw;
+    }
+#else
+    throw std::runtime_error("Sequence catalog snapshots require the bundled engine");
+#endif
+}
+
+void restore_rebuild_sequence_catalog(lbug::main::Database& database,
+    const SequenceCatalogSnapshot& snapshot) {
+#ifdef LBUG_BUNDLED
+    // Never called on a live database: Rust owns the exclusively created
+    // candidate and exposes no writable handle. Failure discards that candidate.
+    lbug::main::ClientContext context(&database);
+    if (context.getDBConfig()->readOnly) {
+        throw std::runtime_error("Cannot restore an offline catalog in read-only mode");
+    }
+    auto txContext = lbug::transaction::TransactionContext::Get(context);
+    txContext->beginWriteTransaction();
+    try {
+        auto catalog = lbug::catalog::Catalog::Get(context);
+        auto tx = lbug::transaction::Transaction::Get(context);
+        if (catalog->typesForOfflineRebuild(tx) != snapshot.types) {
+            throw std::runtime_error("Graph has unexported catalog objects; offline rebuild refuses them");
+        }
+        auto entries = catalog->getSequenceEntries(tx);
+        std::sort(entries.begin(), entries.end(),
+            [](const auto a, const auto b) { return a->getName() < b->getName(); });
+        if (entries.size() != snapshot.entries.size()) {
+            throw std::runtime_error("Sequence set differs in the rebuild candidate");
+        }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i]->getName() != snapshot.entries[i].name) {
+                throw std::runtime_error("Sequence set differs in the rebuild candidate");
+            }
+        }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& saved = snapshot.entries[i];
+            lbug::catalog::SequenceData data;
+            data.usageCount = saved.usageCount;
+            data.currVal = saved.currentValue;
+            data.startValue = saved.startValue;
+            data.increment = saved.increment;
+            data.minValue = saved.minValue;
+            data.maxValue = saved.maxValue;
+            data.cycle = saved.cycle;
+            // Keep the candidate's OID and all existing bindings to that entry.
+            entries[i]->restoreForOfflineRebuild(data, saved.hasParent);
+        }
+        // CHECKPOINT must serialize this catalog even if IMPORT auto-checkpointed.
+        catalog->incrementVersion();
+        txContext->commit();
+    } catch (...) {
+        // State replacement is intentionally not undo-logged. The enclosing
+        // constructor fails; this unpublished candidate may never be reused.
+        txContext->rollback();
+        throw;
+    }
+#else
+    throw std::runtime_error("Offline sequence restore requires the bundled engine");
+#endif
+}
 } // namespace lbug_rs
