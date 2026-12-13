@@ -64,8 +64,8 @@
 
 pub use connection::{Connection, PreparedStatement};
 pub use database::{
-    Database, SequenceCatalogSnapshot, SystemConfig, VerifiedWalPrefix, WalPrefixStopReason,
-    WalRecoveryAction, WalRecoverySnapshot,
+    Database, OfflineRebuildError, SequenceCatalogSnapshot, SystemConfig, VerifiedWalPrefix,
+    WalPrefixStopReason, WalRecoveryAction, WalRecoverySnapshot,
 };
 pub use error::Error;
 pub use logical_type::LogicalType;

@@ -507,7 +507,8 @@ std::unique_ptr<SequenceCatalogSnapshot> database_sequence_catalog(lbug::main::D
     try {
         if (lbug::catalog::Catalog::Get(context)->hasUnexportedRebuildObjects(
                 lbug::transaction::Transaction::Get(context))) {
-            throw std::runtime_error("Graph has unexported catalog objects; offline rebuild refuses them");
+            txContext->commit();
+            return nullptr;
         }
         auto result = std::make_unique<SequenceCatalogSnapshot>();
         result->types = lbug::catalog::Catalog::Get(context)->typesForOfflineRebuild(
@@ -532,7 +533,7 @@ std::unique_ptr<SequenceCatalogSnapshot> database_sequence_catalog(lbug::main::D
 #endif
 }
 
-void restore_rebuild_sequence_catalog(lbug::main::Database& database,
+bool restore_rebuild_sequence_catalog(lbug::main::Database& database,
     const SequenceCatalogSnapshot& snapshot) {
 #ifdef LBUG_BUNDLED
     // Never called on a live database: Rust owns the exclusively created
@@ -547,7 +548,8 @@ void restore_rebuild_sequence_catalog(lbug::main::Database& database,
         auto catalog = lbug::catalog::Catalog::Get(context);
         auto tx = lbug::transaction::Transaction::Get(context);
         if (catalog->typesForOfflineRebuild(tx) != snapshot.types) {
-            throw std::runtime_error("Graph has unexported catalog objects; offline rebuild refuses them");
+            txContext->rollback();
+            return false;
         }
         auto entries = catalog->getSequenceEntries(tx);
         std::sort(entries.begin(), entries.end(),
@@ -576,6 +578,7 @@ void restore_rebuild_sequence_catalog(lbug::main::Database& database,
         // CHECKPOINT must serialize this catalog even if IMPORT auto-checkpointed.
         catalog->incrementVersion();
         txContext->commit();
+        return true;
     } catch (...) {
         // State replacement is intentionally not undo-logged. The enclosing
         // constructor fails; this unpublished candidate may never be reused.

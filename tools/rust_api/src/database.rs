@@ -104,6 +104,40 @@ pub struct Database {
     observer: crate::observer::ObserverSlot,
 }
 
+/// Distinguish deterministic catalog limitations from operational failures
+/// without interpreting engine exception text.
+#[derive(Debug)]
+pub enum OfflineRebuildError {
+    UnsupportedCatalog,
+    Engine(Error),
+}
+
+impl From<Error> for OfflineRebuildError {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+impl fmt::Display for OfflineRebuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedCatalog => {
+                f.write_str("Graph has unexported catalog objects; offline rebuild refuses them")
+            }
+            Self::Engine(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for OfflineRebuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedCatalog => None,
+            Self::Engine(error) => Some(error),
+        }
+    }
+}
+
 /// An engine-owned complete snapshot of user sequences, including SERIAL
 /// allocation state and parent flags, plus the native type inventory used to
 /// refuse unexported objects. It can only be obtained from a read-only database;
@@ -283,10 +317,15 @@ impl Database {
     /// Snapshot complete sequence state from an exclusively borrowed read-only
     /// database. Any Rust connections must be closed before taking this borrow.
     /// This capability requires the bundled engine.
-    pub fn sequence_catalog_snapshot(&mut self) -> Result<SequenceCatalogSnapshot, Error> {
-        Ok(SequenceCatalogSnapshot {
-            native: ffi::database_sequence_catalog(self.db.get_mut().pin_mut())?,
-        })
+    pub fn sequence_catalog_snapshot(
+        &mut self,
+    ) -> Result<SequenceCatalogSnapshot, OfflineRebuildError> {
+        let native =
+            ffi::database_sequence_catalog(self.db.get_mut().pin_mut()).map_err(Error::from)?;
+        if native.is_null() {
+            return Err(OfflineRebuildError::UnsupportedCatalog);
+        }
+        Ok(SequenceCatalogSnapshot { native })
     }
 
     /// Build an unpublished candidate from an export and an opaque source
@@ -306,9 +345,11 @@ impl Database {
         export: E,
         mut config: SystemConfig,
         sequences: &SequenceCatalogSnapshot,
-    ) -> Result<(), Error> {
+    ) -> Result<(), OfflineRebuildError> {
         let candidate = candidate.as_ref();
-        let fail = |message: String| Error::FailedQuery(format!("Offline rebuild: {message}"));
+        let fail = |message: String| {
+            OfflineRebuildError::Engine(Error::FailedQuery(format!("Offline rebuild: {message}")))
+        };
         if config.read_only {
             return Err(fail("candidate configuration is read-only".into()));
         }
@@ -349,10 +390,14 @@ impl Database {
             }
             // All connections have been destroyed. This private FFI has no
             // public live-database counterpart and cannot mutate the source.
-            ffi::restore_rebuild_sequence_catalog(
+            if !ffi::restore_rebuild_sequence_catalog(
                 database.db.get_mut().pin_mut(),
                 &sequences.native,
-            )?;
+            )
+            .map_err(Error::from)?
+            {
+                return Err(OfflineRebuildError::UnsupportedCatalog);
+            }
             {
                 let conn = crate::Connection::new(&database)?;
                 conn.query("CHECKPOINT;")?;
@@ -578,6 +623,37 @@ mod tests {
     use std::collections::HashSet;
     use std::fs::File;
     use std::io::Write;
+
+    #[test]
+    fn offline_rebuild_distinguishes_unexported_types_from_operational_failures() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.db");
+        let export = root.path().join("export");
+        let candidate = root.path().join("candidate.db");
+        {
+            let db = Database::new(&source, SYSTEM_CONFIG_FOR_TESTS)?;
+            let conn = Connection::new(&db)?;
+            conn.query("CREATE NODE TABLE Item(id STRING, PRIMARY KEY(id))")?;
+            conn.query("CREATE TYPE CustomTag AS STRING")?;
+            let path = export
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'");
+            conn.query(&format!("EXPORT DATABASE '{path}'"))?;
+            conn.query("CHECKPOINT;")?;
+        }
+        let mut db = Database::new(&source, SYSTEM_CONFIG_FOR_TESTS.read_only(true))?;
+        let snapshot = db.sequence_catalog_snapshot()?;
+        assert!(matches!(
+            Database::rebuild_from_export(&candidate, &export, SYSTEM_CONFIG_FOR_TESTS, &snapshot),
+            Err(super::OfflineRebuildError::UnsupportedCatalog)
+        ));
+        assert!(matches!(
+            Database::rebuild_from_export(&source, &export, SYSTEM_CONFIG_FOR_TESTS, &snapshot),
+            Err(super::OfflineRebuildError::Engine(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn create_database() -> Result<()> {

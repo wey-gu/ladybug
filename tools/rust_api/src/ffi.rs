@@ -159,7 +159,7 @@ pub(crate) mod ffi {
         fn restore_rebuild_sequence_catalog(
             database: Pin<&mut Database>,
             snapshot: &SequenceCatalogSnapshot,
-        ) -> Result<()>;
+        ) -> Result<bool>;
 
         #[allow(clippy::fn_params_excessive_bools)]
         fn new_database(

@@ -55,7 +55,7 @@ struct SequenceCatalogSnapshot {
 
 std::unique_ptr<SequenceCatalogSnapshot> database_sequence_catalog(lbug::main::Database& database);
 // Crate-private FFI: only the fresh-candidate constructor invokes this helper.
-void restore_rebuild_sequence_catalog(lbug::main::Database& database,
+bool restore_rebuild_sequence_catalog(lbug::main::Database& database,
     const SequenceCatalogSnapshot& snapshot);
 
 
