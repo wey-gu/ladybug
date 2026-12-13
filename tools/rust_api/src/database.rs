@@ -643,6 +643,13 @@ mod tests {
             conn.query("CHECKPOINT;")?;
         }
         let mut db = Database::new(&source, SYSTEM_CONFIG_FOR_TESTS.read_only(true))?;
+        if !cfg!(lbug_bundled) {
+            let error = db.sequence_catalog_snapshot().unwrap_err();
+            assert!(matches!(error, super::OfflineRebuildError::Engine(_)));
+            assert!(error.to_string().contains("require the bundled engine"));
+            assert!(!candidate.exists());
+            return Ok(());
+        }
         let snapshot = db.sequence_catalog_snapshot()?;
         assert!(matches!(
             Database::rebuild_from_export(&candidate, &export, SYSTEM_CONFIG_FOR_TESTS, &snapshot),
