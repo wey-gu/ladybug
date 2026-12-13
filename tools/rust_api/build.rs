@@ -305,6 +305,8 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-env-changed=LBUG_LIBRARY_DIR");
+    println!("cargo:rerun-if-env-changed=LBUG_INCLUDE_DIR");
     println!("cargo:rustc-check-cfg=cfg(lbug_bundled)");
     let mut bundled = false;
     let mut include_paths =
