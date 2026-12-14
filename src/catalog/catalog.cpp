@@ -1,5 +1,7 @@
 #include "catalog/catalog.h"
 
+#include <algorithm>
+
 #include "binder/ddl/bound_create_sequence_info.h"
 #include "binder/ddl/bound_create_table_info.h"
 #include "catalog/catalog_entry/function_catalog_entry.h"
@@ -576,6 +578,22 @@ void Catalog::dropSerialSequence(Transaction* transaction, const TableCatalogEnt
         auto seqName = SequenceCatalogEntry::getSerialName(entry->getName(), definition.getName());
         dropSequence(transaction, seqName);
     }
+}
+
+bool Catalog::hasUnexportedRebuildObjects(const Transaction* transaction) const {
+    return !internalTables->getEntries(transaction).empty() ||
+           !internalSequences->getEntries(transaction).empty();
+}
+
+std::vector<std::pair<std::string, LogicalType>> Catalog::typesForOfflineRebuild(
+    const Transaction* transaction) const {
+    std::vector<std::pair<std::string, LogicalType>> result;
+    for (auto& [name, entry] : types->getEntries(transaction)) {
+        result.emplace_back(name, entry->constCast<TypeCatalogEntry>().getLogicalType().copy());
+    }
+    std::sort(result.begin(), result.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    return result;
 }
 
 void Catalog::serialize(Serializer& ser) const {

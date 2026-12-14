@@ -104,6 +104,62 @@ pub struct Database {
     observer: crate::observer::ObserverSlot,
 }
 
+/// Distinguish deterministic catalog limitations from operational failures
+/// without interpreting engine exception text.
+#[derive(Debug)]
+pub enum OfflineRebuildError {
+    UnsupportedCatalog,
+    Engine(Error),
+}
+
+impl From<Error> for OfflineRebuildError {
+    fn from(error: Error) -> Self {
+        Self::Engine(error)
+    }
+}
+
+impl fmt::Display for OfflineRebuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedCatalog => {
+                f.write_str("Graph has unexported catalog objects; offline rebuild refuses them")
+            }
+            Self::Engine(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for OfflineRebuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnsupportedCatalog => None,
+            Self::Engine(error) => Some(error),
+        }
+    }
+}
+
+/// An engine-owned complete snapshot of user sequences, including SERIAL
+/// allocation state and parent flags, plus the native type inventory used to
+/// refuse unexported objects. It can only be obtained from a read-only database;
+/// there is no external constructor or deserializer.
+pub struct SequenceCatalogSnapshot {
+    native: UniquePtr<ffi::SequenceCatalogSnapshot>,
+}
+
+impl PartialEq for SequenceCatalogSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.native.equals(&other.native)
+    }
+}
+impl Eq for SequenceCatalogSnapshot {}
+
+impl fmt::Debug for SequenceCatalogSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SequenceCatalogSnapshot")
+            .finish_non_exhaustive()
+    }
+}
+
 unsafe impl Send for Database {}
 unsafe impl Sync for Database {}
 
@@ -225,7 +281,9 @@ impl Database {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
     }
 
-    pub(crate) fn statement_observer(&self) -> Option<std::sync::Arc<dyn crate::StatementObserver>> {
+    pub(crate) fn statement_observer(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::StatementObserver>> {
         self.observer
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -252,8 +310,106 @@ impl Database {
                 config.throw_on_wal_replay_failure,
                 config.enable_checksums,
             )?),
-            observer: Default::default(),
+            observer: std::sync::RwLock::default(),
         })
+    }
+
+    /// Snapshot complete sequence state from an exclusively borrowed read-only
+    /// database. Any Rust connections must be closed before taking this borrow.
+    /// This capability requires the bundled engine.
+    pub fn sequence_catalog_snapshot(
+        &mut self,
+    ) -> Result<SequenceCatalogSnapshot, OfflineRebuildError> {
+        let native =
+            ffi::database_sequence_catalog(self.db.get_mut().pin_mut()).map_err(Error::from)?;
+        if native.is_null() {
+            return Err(OfflineRebuildError::UnsupportedCatalog);
+        }
+        Ok(SequenceCatalogSnapshot { native })
+    }
+
+    /// Build an unpublished candidate from an export and an opaque source
+    /// sequence snapshot using the bundled engine. A read-only candidate
+    /// configuration is refused. The file is created exclusively; existing
+    /// files and recovery sidecars are refused and never modified or removed.
+    ///
+    /// The caller must own the enclosing directory/custody lease until final
+    /// publication. No writable handle escapes this function. Sequence state
+    /// replacement is NOT WAL-backed: failure or process death leaves a failed
+    /// candidate which must never be resumed or published. Success requires a
+    /// checkpoint, closing every handle, and a new read-only instance whose
+    /// complete sequence catalog equals the source snapshot. The caller still
+    /// verifies tables, rows, macros, indexes and publication authority.
+    pub fn rebuild_from_export<P: AsRef<Path>, E: AsRef<Path>>(
+        candidate: P,
+        export: E,
+        mut config: SystemConfig,
+        sequences: &SequenceCatalogSnapshot,
+    ) -> Result<(), OfflineRebuildError> {
+        let candidate = candidate.as_ref();
+        let fail = |message: String| {
+            OfflineRebuildError::Engine(Error::FailedQuery(format!("Offline rebuild: {message}")))
+        };
+        if config.read_only {
+            return Err(fail("candidate configuration is read-only".into()));
+        }
+        if candidate.as_os_str().is_empty() || candidate == Path::new(":memory:") {
+            return Err(fail("candidate must be a new on-disk file".into()));
+        }
+        for suffix in [".wal", ".shadow", ".lock"] {
+            let mut sidecar = candidate.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            match std::fs::symlink_metadata(&sidecar) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(fail("candidate has an existing recovery sidecar".into())),
+                Err(error) => return Err(fail(error.to_string())),
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // Atomic exclusive creation also refuses dangling symlinks. Keep the
+        // reservation alive through import and verification; the caller owns
+        // the private directory and the identity across publication.
+        let _reservation = options.open(candidate).map_err(|e| fail(e.to_string()))?;
+        let export = export
+            .as_ref()
+            .to_str()
+            .ok_or_else(|| fail("export path is not UTF-8".into()))?;
+        let literal = export.replace('\\', "\\\\").replace('\'', "\\'");
+        config.auto_checkpoint = false;
+        {
+            let mut database = Self::new(candidate, config.clone())?;
+            {
+                let conn = crate::Connection::new(&database)?;
+                conn.query(&format!("IMPORT DATABASE '{literal}'"))?;
+            }
+            // All connections have been destroyed. This private FFI has no
+            // public live-database counterpart and cannot mutate the source.
+            if !ffi::restore_rebuild_sequence_catalog(
+                database.db.get_mut().pin_mut(),
+                &sequences.native,
+            )
+            .map_err(Error::from)?
+            {
+                return Err(OfflineRebuildError::UnsupportedCatalog);
+            }
+            {
+                let conn = crate::Connection::new(&database)?;
+                conn.query("CHECKPOINT;")?;
+            }
+        }
+        let mut reopened = Self::new(candidate, config.read_only(true))?;
+        if reopened.sequence_catalog_snapshot()? != *sequences {
+            return Err(fail(
+                "sequence catalog differs after checkpoint and reopen".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Runs a recovery callback after acquiring the database file lock and before WAL replay.
@@ -295,7 +451,7 @@ impl Database {
         match db {
             Ok(db) => Ok(Database {
                 db: UnsafeCell::new(db),
-                observer: Default::default(),
+                observer: std::sync::RwLock::default(),
             }),
             Err(_) if callback.1 => Err(Error::BeforeRecoveryFailed),
             Err(error) => Err(error.into()),
@@ -418,7 +574,7 @@ impl Database {
         match db {
             Ok(db) => Ok(Database {
                 db: UnsafeCell::new(db),
-                observer: Default::default(),
+                observer: std::sync::RwLock::default(),
             }),
             Err(error) => Err(match callback.2 {
                 Some(RecoveryCallbackFailure::AdmissionFailed) => Error::WalAdmissionFailed,
@@ -467,6 +623,44 @@ mod tests {
     use std::collections::HashSet;
     use std::fs::File;
     use std::io::Write;
+
+    #[test]
+    fn offline_rebuild_distinguishes_unexported_types_from_operational_failures() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.db");
+        let export = root.path().join("export");
+        let candidate = root.path().join("candidate.db");
+        {
+            let db = Database::new(&source, SYSTEM_CONFIG_FOR_TESTS)?;
+            let conn = Connection::new(&db)?;
+            conn.query("CREATE NODE TABLE Item(id STRING, PRIMARY KEY(id))")?;
+            conn.query("CREATE TYPE CustomTag AS STRING")?;
+            let path = export
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'");
+            conn.query(&format!("EXPORT DATABASE '{path}'"))?;
+            conn.query("CHECKPOINT;")?;
+        }
+        let mut db = Database::new(&source, SYSTEM_CONFIG_FOR_TESTS.read_only(true))?;
+        if !cfg!(lbug_bundled) {
+            let error = db.sequence_catalog_snapshot().unwrap_err();
+            assert!(matches!(error, super::OfflineRebuildError::Engine(_)));
+            assert!(error.to_string().contains("require the bundled engine"));
+            assert!(!candidate.exists());
+            return Ok(());
+        }
+        let snapshot = db.sequence_catalog_snapshot()?;
+        assert!(matches!(
+            Database::rebuild_from_export(&candidate, &export, SYSTEM_CONFIG_FOR_TESTS, &snapshot),
+            Err(super::OfflineRebuildError::UnsupportedCatalog)
+        ));
+        assert!(matches!(
+            Database::rebuild_from_export(&source, &export, SYSTEM_CONFIG_FOR_TESTS, &snapshot),
+            Err(super::OfflineRebuildError::Engine(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn create_database() -> Result<()> {

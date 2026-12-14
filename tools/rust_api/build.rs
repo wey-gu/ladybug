@@ -305,6 +305,9 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-env-changed=LBUG_LIBRARY_DIR");
+    println!("cargo:rerun-if-env-changed=LBUG_INCLUDE_DIR");
+    println!("cargo:rustc-check-cfg=cfg(lbug_bundled)");
     let mut bundled = false;
     let mut include_paths =
         vec![Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("include")];
@@ -318,6 +321,7 @@ fn main() {
     } else {
         include_paths.extend(build_bundled_cmake());
         bundled = true;
+        println!("cargo:rustc-cfg=lbug_bundled");
     }
     if link_mode() == "static" {
         link_libraries();

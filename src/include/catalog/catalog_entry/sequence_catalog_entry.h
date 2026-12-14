@@ -67,6 +67,10 @@ public:
     void nextKVal(transaction::Transaction* transaction, const uint64_t& count,
         common::ValueVector& resultVector);
     void rollbackVal(const uint64_t& usageCount, const int64_t& currVal);
+    // Only for an unpublished, exclusively owned rebuild candidate. The caller
+    // must checkpoint, close and independently verify before publication. This
+    // is deliberately not a transactional/WAL state-update API.
+    void restoreForOfflineRebuild(const SequenceData& state, bool hasParent);
 
     //===--------------------------------------------------------------------===//
     // serialization & deserialization

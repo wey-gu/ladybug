@@ -43,16 +43,16 @@ pub(crate) fn notify(
     statement: &str,
     params: &[(String, Value)],
 ) -> Result<(), Error> {
-    if OBSERVING.with(Cell::get) {
-        return Ok(());
-    }
-    OBSERVING.with(|flag| flag.set(true));
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             OBSERVING.with(|flag| flag.set(false));
         }
     }
+    if OBSERVING.with(Cell::get) {
+        return Ok(());
+    }
+    OBSERVING.with(|flag| flag.set(true));
     let _reset = Reset;
     observer.statement_succeeded(connection, statement, params)
 }

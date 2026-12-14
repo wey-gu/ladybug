@@ -200,6 +200,12 @@ public:
 
     void incrementVersion() { version++; }
     uint64_t getVersion() const { return version; }
+    // Internal graph objects are outside EXPORT DATABASE's user table family.
+    // Type entries are captured separately, including built-in extension types,
+    // so missing user types are detected without a hard-coded allowlist.
+    bool hasUnexportedRebuildObjects(const transaction::Transaction* transaction) const;
+    std::vector<std::pair<std::string, common::LogicalType>> typesForOfflineRebuild(
+        const transaction::Transaction* transaction) const;
     bool changedSinceLastCheckpoint() const { return version != 0; }
     void resetVersion() { version = 0; }
 
