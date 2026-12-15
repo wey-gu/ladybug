@@ -55,6 +55,21 @@ jobs:
         run: >-
           cargo +1.98.1 test --manifest-path tools/rust_api/Cargo.toml
           --locked --no-default-features --test json_get_string -j 2 -- --test-threads=1
+      - name: Lint the native timeout fixture
+        run: >-
+          cargo +1.98.1 clippy --manifest-path tools/rust_api/Cargo.toml
+          --locked --no-default-features
+          --test native_timeout_gate -j 2 -- -D warnings
+      - name: Check native timeout fixture formatting
+        run: >-
+          rustfmt +1.98.1 --edition 2021 --check
+          tools/rust_api/src/connection.rs tools/rust_api/src/ffi.rs
+          tools/rust_api/tests/native_timeout_gate.rs
+      - name: Execute connection-local native timeout guards
+        run: >-
+          cargo +1.98.1 test --manifest-path tools/rust_api/Cargo.toml
+          --locked --no-default-features
+          --test native_timeout_gate -j 2 -- --test-threads=1
       - name: Retain native build reuse receipt
         if: always()
         uses: actions/upload-artifact@v4

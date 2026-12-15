@@ -98,6 +98,11 @@ public:
     bool interrupted() const { return activeQuery.interrupted; }
     bool hasTimeout() const { return clientConfig.timeoutInMS != 0; }
     void setQueryTimeOut(uint64_t timeoutInMS);
+    // Fixture-only one-shot scheduling seam. It never interrupts a query.
+    void armQueryTimeoutGateForTesting(uint64_t maxWaitMS);
+    void clearQueryTimeoutGateForTesting();
+    bool observedQueryTimeoutGateForTesting() const;
+    void awaitQueryTimeoutForTesting();
     uint64_t getQueryTimeOut() const;
     void startTimer();
     uint64_t getTimeoutRemainingInMS() const;
@@ -225,6 +230,9 @@ private:
     ClientConfig clientConfig;
     // Current query.
     ActiveQuery activeQuery;
+    // One connection-local fixture gate; ordinary execution leaves it unarmed.
+    std::atomic<uint64_t> queryTimeoutGateWaitMSForTesting{0};
+    std::atomic<bool> queryTimeoutGateObservedForTesting{false};
     // Cache prepare statement.
     CachedPreparedStatementManager cachedPreparedStatementManager;
     // Transaction context.

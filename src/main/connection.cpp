@@ -74,6 +74,18 @@ void Connection::interrupt() {
     clientContext->interrupt();
 }
 
+void Connection::armQueryTimeoutGateForTesting(uint64_t maxWaitMS) {
+    clientContext->armQueryTimeoutGateForTesting(maxWaitMS);
+}
+
+void Connection::clearQueryTimeoutGateForTesting() {
+    clientContext->clearQueryTimeoutGateForTesting();
+}
+
+bool Connection::observedQueryTimeoutGateForTesting() const {
+    return clientContext->observedQueryTimeoutGateForTesting();
+}
+
 void Connection::setQueryTimeOut(uint64_t timeoutInMS) {
     dbLifeCycleManager->checkDatabaseClosedOrThrow();
     clientContext->setQueryTimeOut(timeoutInMS);
