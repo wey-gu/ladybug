@@ -122,6 +122,10 @@ bool ClientContext::observedQueryTimeoutGateForTesting() const {
     return queryTimeoutGateObservedForTesting.load(std::memory_order_acquire);
 }
 
+void ClientContext::clearQueryTimeoutGateForTesting() {
+    queryTimeoutGateWaitMSForTesting.store(0, std::memory_order_release);
+}
+
 void ClientContext::awaitQueryTimeoutForTesting() {
     if (queryTimeoutGateWaitMSForTesting.load(std::memory_order_relaxed) == 0) {
         return;

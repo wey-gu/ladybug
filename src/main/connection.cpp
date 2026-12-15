@@ -78,6 +78,10 @@ void Connection::armQueryTimeoutGateForTesting(uint64_t maxWaitMS) {
     clientContext->armQueryTimeoutGateForTesting(maxWaitMS);
 }
 
+void Connection::clearQueryTimeoutGateForTesting() {
+    clientContext->clearQueryTimeoutGateForTesting();
+}
+
 bool Connection::observedQueryTimeoutGateForTesting() const {
     return clientContext->observedQueryTimeoutGateForTesting();
 }

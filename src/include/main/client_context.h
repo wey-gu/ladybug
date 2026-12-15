@@ -100,6 +100,7 @@ public:
     void setQueryTimeOut(uint64_t timeoutInMS);
     // Fixture-only one-shot scheduling seam. It never interrupts a query.
     void armQueryTimeoutGateForTesting(uint64_t maxWaitMS);
+    void clearQueryTimeoutGateForTesting();
     bool observedQueryTimeoutGateForTesting() const;
     void awaitQueryTimeoutForTesting();
     uint64_t getQueryTimeOut() const;

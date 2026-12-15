@@ -264,7 +264,7 @@ impl<'a> Connection<'a> {
     /// connection. The fixture bound must be in `1..=30_000` milliseconds.
     /// Single-threaded engine builds refuse this fixture. Preparation failures
     /// that never reach a worker leave the gate armed for the next execution.
-    #[cfg(feature = "test_execution_hooks")]
+    /// Clear any remaining arm when the fixture's execution scope ends.
     #[doc(hidden)]
     pub fn arm_query_timeout_gate_for_testing(&self, max_wait_ms: u64) -> Result<(), Error> {
         let conn = unsafe { (*self.conn.get()).pin_mut() };
@@ -274,10 +274,17 @@ impl<'a> Connection<'a> {
 
     /// Whether the last armed gate observed both native interruption and expiry.
     /// This is a fixture observation; arming another gate clears it.
-    #[cfg(feature = "test_execution_hooks")]
     #[doc(hidden)]
     pub fn observed_query_timeout_gate_for_testing(&self) -> bool {
         unsafe { (*self.conn.get()).as_ref().unwrap() }.observedQueryTimeoutGateForTesting()
+    }
+
+    /// Disarm a gate that no worker has consumed, retaining its observation.
+    /// A worker that already consumed the gate still owns its bounded wait.
+    #[doc(hidden)]
+    pub fn clear_query_timeout_gate_for_testing(&self) {
+        let conn = unsafe { (*self.conn.get()).pin_mut() };
+        conn.clearQueryTimeoutGateForTesting();
     }
 }
 

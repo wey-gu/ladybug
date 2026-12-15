@@ -103,6 +103,7 @@ public:
 
     // Test fixtures may hold one worker until the normal native timeout fires.
     LBUG_API void armQueryTimeoutGateForTesting(uint64_t maxWaitMS);
+    LBUG_API void clearQueryTimeoutGateForTesting();
     LBUG_API bool observedQueryTimeoutGateForTesting() const;
 
     template<typename TR, typename... Args>
