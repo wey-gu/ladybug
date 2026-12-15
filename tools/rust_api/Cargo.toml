@@ -48,6 +48,8 @@ time = { version = "0.3", features = ["macros"] }
 default = []
 arrow = ["dep:arrow"]
 extension_tests = []
+# Explicit fixture API; ordinary queries never arm this one-shot gate.
+test_execution_hooks = []
 
 [package.metadata.docs.rs]
 all-features = true

@@ -254,6 +254,31 @@ impl<'a> Connection<'a> {
         let conn = unsafe { (*self.conn.get()).pin_mut() };
         conn.setQueryTimeOut(timeout_ms);
     }
+
+    /// Arm a one-shot native gate on this connection's next worker-backed query.
+    ///
+    /// Fixtures must configure a positive query timeout and exclusively arrange this
+    /// connection before dispatch. One registered worker waits for the engine's
+    /// own interruption, after its timer starts and without retaining a task lock.
+    /// This method does not interrupt, fabricate a query error, or affect another
+    /// connection. The fixture bound must be in `1..=30_000` milliseconds.
+    /// Single-threaded engine builds refuse this fixture. Preparation failures
+    /// that never reach a worker leave the gate armed for the next execution.
+    #[cfg(feature = "test_execution_hooks")]
+    #[doc(hidden)]
+    pub fn arm_query_timeout_gate_for_testing(&self, max_wait_ms: u64) -> Result<(), Error> {
+        let conn = unsafe { (*self.conn.get()).pin_mut() };
+        conn.armQueryTimeoutGateForTesting(max_wait_ms)?;
+        Ok(())
+    }
+
+    /// Whether the last armed gate observed both native interruption and expiry.
+    /// This is a fixture observation; arming another gate clears it.
+    #[cfg(feature = "test_execution_hooks")]
+    #[doc(hidden)]
+    pub fn observed_query_timeout_gate_for_testing(&self) -> bool {
+        unsafe { (*self.conn.get()).as_ref().unwrap() }.observedQueryTimeoutGateForTesting()
+    }
 }
 
 #[cfg(test)]

@@ -257,6 +257,13 @@ pub(crate) mod ffi {
         fn setMaxNumThreadForExec(self: Pin<&mut Connection>, num_threads: u64);
         fn interrupt(self: Pin<&mut Connection>) -> Result<()>;
         fn setQueryTimeOut(self: Pin<&mut Connection>, timeout_ms: u64);
+        #[cfg(feature = "test_execution_hooks")]
+        fn armQueryTimeoutGateForTesting(
+            self: Pin<&mut Connection>,
+            max_wait_ms: u64,
+        ) -> Result<()>;
+        #[cfg(feature = "test_execution_hooks")]
+        fn observedQueryTimeoutGateForTesting(self: &Connection) -> bool;
     }
 
     #[namespace = "lbug::main"]

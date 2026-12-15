@@ -1,5 +1,8 @@
 #include "main/client_context.h"
 
+#include <chrono>
+#include <thread>
+
 #include "binder/binder.h"
 #include "common/exception/checkpoint.h"
 #include "common/exception/connection.h"
@@ -100,6 +103,48 @@ void ClientContext::startTimer() {
     if (hasTimeout()) {
         activeQuery.timer.start();
     }
+}
+
+void ClientContext::armQueryTimeoutGateForTesting(uint64_t maxWaitMS) {
+    if (maxWaitMS == 0 || maxWaitMS > 30000) {
+        throw RuntimeException{"Native timeout test gate bound must be in 1..30000 ms."};
+    }
+#ifdef __SINGLE_THREADED__
+    throw RuntimeException{"Native timeout test gate requires worker-backed execution."};
+#else
+    lock_t lck{mtx};
+    queryTimeoutGateObservedForTesting.store(false, std::memory_order_relaxed);
+    queryTimeoutGateWaitMSForTesting.store(maxWaitMS, std::memory_order_release);
+#endif
+}
+
+bool ClientContext::observedQueryTimeoutGateForTesting() const {
+    return queryTimeoutGateObservedForTesting.load(std::memory_order_acquire);
+}
+
+void ClientContext::awaitQueryTimeoutForTesting() {
+    if (queryTimeoutGateWaitMSForTesting.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const auto maxWaitMS = queryTimeoutGateWaitMSForTesting.exchange(0, std::memory_order_acq_rel);
+    if (maxWaitMS == 0) {
+        return;
+    }
+    if (!hasTimeout()) {
+        throw RuntimeException{"Native timeout test gate requires a query deadline."};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMS);
+    // The registered worker keeps its task incomplete while the normal scheduler
+    // expires the active query timer. Neither the task nor ClientContext mutex
+    // may be acquired here: the scheduling/query threads need them to progress.
+    while (!interrupted()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw RuntimeException{"Native timeout test gate wait bound expired."};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    queryTimeoutGateObservedForTesting.store(getTimeoutRemainingInMS() == 0,
+        std::memory_order_release);
 }
 
 void ClientContext::setQueryTimeOut(uint64_t timeoutInMS) {

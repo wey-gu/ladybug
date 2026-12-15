@@ -101,6 +101,10 @@ public:
      */
     LBUG_API void setQueryTimeOut(uint64_t timeoutInMS);
 
+    // Test fixtures may hold one worker until the normal native timeout fires.
+    LBUG_API void armQueryTimeoutGateForTesting(uint64_t maxWaitMS);
+    LBUG_API bool observedQueryTimeoutGateForTesting() const;
+
     template<typename TR, typename... Args>
     void createScalarFunction(std::string name, TR (*udfFunc)(Args...)) {
         addScalarFunction(name, function::UDF::getFunction<TR, Args...>(name, udfFunc));
