@@ -75,6 +75,8 @@ TEST(LocalHashIndexTests, EmptyPartitionsAllocateOnlyOnInsertAndReleaseOnClear) 
     HashIndexLocalStorage<int64_t> partition(mm, nullptr);
     offset_t result = 0;
     partition.reserveInserts(0);
+    partition.reserveInserts(1);
+    partition.reserveInserts(8192);
     EXPECT_EQ(HashIndexLocalLookupState::KEY_NOT_EXIST, partition.lookup(7, result, isVisible));
     EXPECT_FALSE(partition.discard(7));
     partition.deleteKey(7);

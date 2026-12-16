@@ -125,8 +125,10 @@ public:
 
     void reserveInserts(uint64_t newEntries) {
         std::unique_lock xLock{mtx};
-        if (newEntries > 0) {
-            insertionIndex().reserve(newEntries);
+        // bulkReserve distributes an estimate to every partition, including
+        // untouched ones. Cold partitions reserve for the actual append batch.
+        if (localInsertions && newEntries > 0) {
+            localInsertions->reserve(newEntries);
         }
     }
 
