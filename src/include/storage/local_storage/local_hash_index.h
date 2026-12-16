@@ -27,14 +27,14 @@ public:
     using KeyType = InMemHashIndex<T>::KeyType;
 
     explicit HashIndexLocalStorage(MemoryManager& memoryManager, OverflowFileHandle* handle)
-        : localDeletions{}, localInsertions{memoryManager, handle} {}
+        : memoryManager{memoryManager}, overflowFileHandle{handle} {}
     HashIndexLocalLookupState lookup(KeyType key, common::offset_t& result,
         visible_func isVisible) {
         std::shared_lock sLock{mtx};
         if (localDeletions.contains(key)) {
             return HashIndexLocalLookupState::KEY_DELETED;
         }
-        if (localInsertions.lookup(key, result, isVisible)) {
+        if (localInsertions && localInsertions->lookup(key, result, isVisible)) {
             return HashIndexLocalLookupState::KEY_FOUND;
         }
         return HashIndexLocalLookupState::KEY_NOT_EXIST;
@@ -42,23 +42,24 @@ public:
 
     void deleteKey(KeyType key) {
         std::unique_lock xLock{mtx};
-        if (!localInsertions.deleteKey(key)) {
+        if (!eraseInsertion(key)) {
             localDeletions.insert(static_cast<OwnedType>(key));
         }
     }
 
     bool discard(KeyType key) {
         std::unique_lock xLock{mtx};
-        return localInsertions.deleteKey(key);
+        return eraseInsertion(key);
     }
 
     bool insert(OwnedType&& key, common::offset_t value, visible_func isVisible) {
         std::unique_lock xLock{mtx};
+        auto& index = insertionIndex();
         auto iter = localDeletions.find(key);
         if (iter != localDeletions.end()) {
             localDeletions.erase(iter);
         }
-        return localInsertions.append(std::move(key), value, isVisible);
+        return index.append(std::move(key), value, isVisible);
     }
 
     void reserveSpaceForAppend(uint32_t numNewEntries) {
@@ -67,7 +68,9 @@ public:
     }
 
     void reserveSpaceForAppendNoLock(uint32_t numNewEntries) {
-        localInsertions.reserveSpaceForAppend(numNewEntries);
+        if (numNewEntries > 0) {
+            insertionIndex().reserveSpaceForAppend(numNewEntries);
+        }
     }
 
     bool append(OwnedType&& key, common::offset_t value, visible_func isVisible) {
@@ -76,7 +79,7 @@ public:
     }
 
     bool appendNoLock(OwnedType&& key, common::offset_t value, visible_func isVisible) {
-        return localInsertions.append(std::move(key), value, isVisible);
+        return insertionIndex().append(std::move(key), value, isVisible);
     }
 
     size_t append(IndexBuffer<OwnedType>& buffer, uint64_t bufferOffset, visible_func isVisible) {
@@ -86,22 +89,26 @@ public:
 
     size_t appendNoLock(IndexBuffer<OwnedType>& buffer, uint64_t bufferOffset,
         visible_func isVisible) {
-        return localInsertions.append(buffer, bufferOffset, isVisible);
+        if (bufferOffset == buffer.size()) {
+            return 0;
+        }
+        return insertionIndex().append(buffer, bufferOffset, isVisible);
     }
 
     bool hasUpdates() {
         std::shared_lock sLock{mtx};
-        return !(localInsertions.empty() && localDeletions.empty());
+        return !localDeletions.empty() || (localInsertions && !localInsertions->empty());
     }
 
     int64_t getNetInserts() {
         std::shared_lock sLock{mtx};
-        return static_cast<int64_t>(localInsertions.size()) - localDeletions.size();
+        const auto inserted = localInsertions ? localInsertions->size() : 0;
+        return static_cast<int64_t>(inserted) - static_cast<int64_t>(localDeletions.size());
     }
 
     void clear() {
         std::unique_lock xLock{mtx};
-        localInsertions.clear();
+        localInsertions.reset();
         localDeletions.clear();
     }
 
@@ -111,12 +118,16 @@ public:
         for (auto& key : localDeletions) {
             deleteOp(key);
         }
-        insertOp(localInsertions);
+        if (localInsertions) {
+            insertOp(*localInsertions);
+        }
     }
 
     void reserveInserts(uint64_t newEntries) {
         std::unique_lock xLock{mtx};
-        localInsertions.reserve(newEntries);
+        if (newEntries > 0) {
+            insertionIndex().reserve(newEntries);
+        }
     }
 
     bool tryLock() { return mtx.try_lock(); }
@@ -131,7 +142,29 @@ private:
         common::StringUtils::string_hash, std::hash<T>>;
     std::shared_mutex mtx;
     std::unordered_set<OwnedType, hash_function, std::equal_to<>> localDeletions;
-    InMemHashIndex<T> localInsertions;
+    MemoryManager& memoryManager;
+    OverflowFileHandle* overflowFileHandle;
+    std::unique_ptr<InMemHashIndex<T>> localInsertions;
+
+    // Rollback can remove the final local insert without a later checkpoint.
+    bool eraseInsertion(KeyType key) {
+        if (!localInsertions || !localInsertions->deleteKey(key)) {
+            return false;
+        }
+        if (localInsertions->empty()) {
+            localInsertions.reset();
+        }
+        return true;
+    }
+
+    // Caller owns the exclusive lock, including the bulk append path. Each
+    // index reserves a page, so leave untouched and deletion-only partitions empty.
+    InMemHashIndex<T>& insertionIndex() {
+        if (!localInsertions) {
+            localInsertions = std::make_unique<InMemHashIndex<T>>(memoryManager, overflowFileHandle);
+        }
+        return *localInsertions;
+    }
 };
 
 class LocalHashIndex {
