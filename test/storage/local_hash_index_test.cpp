@@ -108,6 +108,7 @@ TEST(LocalHashIndexTests, LazyPartitionPreservesBulkAndDeleteOnlyCheckpoint) {
     partition.clear();
     const auto baseline = bm.getNonEvictableMemory();
     partition.reserveSpaceForAppend(2);
+    EXPECT_EQ(baseline, bm.getNonEvictableMemory());
     ASSERT_TRUE(partition.append(7, 42, isVisible));
     ASSERT_TRUE(partition.append(8, 43, isVisible));
     ASSERT_TRUE(partition.discard(7));

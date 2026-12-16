@@ -68,8 +68,8 @@ public:
     }
 
     void reserveSpaceForAppendNoLock(uint32_t numNewEntries) {
-        if (numNewEntries > 0) {
-            insertionIndex().reserveSpaceForAppend(numNewEntries);
+        if (localInsertions && numNewEntries > 0) {
+            localInsertions->reserveSpaceForAppend(numNewEntries);
         }
     }
 
