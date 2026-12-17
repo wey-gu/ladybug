@@ -206,7 +206,7 @@ public:
             if (newIter.slot->header.numEntries() == 0) {
                 reclaimOverflowSlots(SlotIterator(slotId, this));
             }
-
+            --indexHeader.numEntries;
             return true;
         }
         return false;
