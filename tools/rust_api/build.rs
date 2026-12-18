@@ -14,8 +14,12 @@ fn get_target() -> String {
 }
 
 fn link_libraries() {
-    // This also needs to be set by any crates using it if they want to use extensions
-    if !cfg!(windows) && link_mode() == "static" {
+    // Only export the host binary's dynamic symbol table when dynamic
+    // extension loading is explicitly requested. Our fork statically links
+    // builtin extensions below; unconditionally emitting `-rdynamic` forces
+    // every global Rust/C++ symbol into the executable's export trie/dynsym
+    // (~47.7 MiB raw on macOS nmem-server) and blocks linker dead-stripping.
+    if !cfg!(windows) && link_mode() == "static" && cfg!(feature = "dynamic-extensions") {
         println!("cargo:rustc-link-arg=-rdynamic");
     }
     if cfg!(windows) && link_mode() == "dylib" {
