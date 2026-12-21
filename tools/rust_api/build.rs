@@ -136,6 +136,9 @@ fn prebuilt_cmake_tree(source: &Path, profile: &str) -> Option<PathBuf> {
         "prebuilt CMake source must match this crate"
     );
     println!("cargo:rerun-if-changed={}", cache_path.display());
+    // Only an externally built tree is an input. Watching our own OUT_DIR/build/src
+    // makes CMake's generated files invalidate the next unchanged Cargo build.
+    println!("cargo:rerun-if-changed={}", path.join("src").display());
     Some(path)
 }
 
@@ -172,7 +175,6 @@ fn build_bundled_cmake() -> Vec<PathBuf> {
         .unwrap_or_else(|| build.build().join("build"));
 
     let lbug_lib_path = build_tree.join("src");
-    println!("cargo:rerun-if-changed={}", lbug_lib_path.display());
     println!("cargo:rustc-link-search=native={}", lbug_lib_path.display());
 
     // Stage the statically-linked builtin extension archives (our fork's
