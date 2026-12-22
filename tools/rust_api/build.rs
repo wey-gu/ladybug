@@ -142,6 +142,30 @@ fn prebuilt_cmake_tree(source: &Path, profile: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+// Cargo watches directories recursively. CMake writes archives and FTS
+// dictionaries to extension/<name>/build during this very build. Watch
+// each sibling instead, retaining recursive tracking inside source trees.
+fn watch_extension_sources(root: &Path) {
+    let mut inputs = Vec::new();
+    for entry in std::fs::read_dir(root).expect("read extension directory") {
+        let path = entry.expect("read extension entry").path();
+        if path.is_dir() {
+            for child in std::fs::read_dir(&path).expect("read extension sources") {
+                let child = child.expect("read extension source");
+                if child.file_name() != "build" {
+                    inputs.push(child.path());
+                }
+            }
+        } else {
+            inputs.push(path);
+        }
+    }
+    inputs.sort();
+    for input in inputs {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
+}
+
 fn build_bundled_cmake() -> Vec<PathBuf> {
     let lbug_root = {
         let root = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("lbug-src");
@@ -171,8 +195,10 @@ fn build_bundled_cmake() -> Vec<PathBuf> {
     }
     // Cargo check and test can use different OUT_DIRs. An explicit completed
     // tree reuses the same native build without changing bundled FFI or profile.
-    let build_tree = prebuilt_cmake_tree(&lbug_root, build.get_profile())
-        .unwrap_or_else(|| build.build().join("build"));
+    let prebuilt = prebuilt_cmake_tree(&lbug_root, build.get_profile());
+    let watch_archives = prebuilt.is_some();
+    let build_tree = prebuilt.unwrap_or_else(|| build.build().join("build"));
+    watch_extension_sources(&lbug_root.join("extension"));
 
     let lbug_lib_path = build_tree.join("src");
     println!("cargo:rustc-link-search=native={}", lbug_lib_path.display());
@@ -190,7 +216,10 @@ fn build_bundled_cmake() -> Vec<PathBuf> {
             .join("build")
             .join(format!("lib{ext}_static.lbug_extension"));
         let dst = ext_lib_dir.join(format!("liblbug_{ext}_static_extension.a"));
-        println!("cargo:rerun-if-changed={}", src.display());
+        // Only callers supplying a prebuilt tree own these archives.
+        if watch_archives {
+            println!("cargo:rerun-if-changed={}", src.display());
+        }
         if src.exists() {
             std::fs::copy(&src, &dst)
                 .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), dst.display()));
@@ -285,11 +314,6 @@ fn build_ffi(
     // Unfortunately they appear to need to be specified individually since the symlink is
     // considered to be changed each time.
     println!("cargo:rerun-if-changed=lbug-src/src");
-    // The builtin extensions (fts/algo/json/vector) are statically linked into this
-    // crate, so an edit under extension/ changes the shipped binary. Without this
-    // line cargo reports the crate Fresh and silently keeps the stale archive, which
-    // is invisible: the build is green and the fix is simply not in the artifact.
-    println!("cargo:rerun-if-changed=lbug-src/extension");
     println!("cargo:rerun-if-changed=lbug-src/cmake");
     println!("cargo:rerun-if-changed=lbug-src/third_party");
     println!("cargo:rerun-if-changed=lbug-src/CMakeLists.txt");
