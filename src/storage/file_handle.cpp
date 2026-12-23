@@ -131,15 +131,13 @@ void FileHandle::unpinPage(page_idx_t pageIdx) {
     bm->unpin(*this, pageIdx);
 }
 
-void FileHandle::resetToZeroPagesAndPageCapacity() {
-    removePageIdxAndTruncateIfNecessary(0 /* pageIdx */);
-    if (isInMemoryMode()) {
-        for (auto i = 0u; i < numPages; i++) {
-            bm->unpin(*this, i);
-        }
-    } else {
-        fileInfo->truncate(0 /* size */);
-    }
+void FileHandle::truncateForShadowReuse() {
+    std::unique_lock lock{fhSharedMutex};
+    KU_ASSERT(!isNewTmpFile() && fileInfo);
+    fileInfo->truncate(0);
+    // VMRegion only allocates frame groups. Keep the mapping and page states at
+    // their high-water mark. addNewPageWithoutLock resets each state before reuse.
+    numPages = 0;
 }
 
 uint8_t* FileHandle::getFrame(page_idx_t pageIdx) {

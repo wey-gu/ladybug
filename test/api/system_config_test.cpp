@@ -1,6 +1,9 @@
+#include <filesystem>
+
 #include "api_test/api_test.h"
 #include "common/exception/buffer_manager.h"
 #include "common/system_config.h"
+#include "storage/storage_utils.h"
 
 using namespace lbug::common;
 using namespace lbug::testing;
@@ -91,6 +94,40 @@ TEST_F(SystemConfigTest, testMaxDBSize) {
         ASSERT_EQ(std::string(e.what()),
             "Buffer manager exception: No more frame groups can be added to the allocator.");
     }
+}
+
+TEST_F(SystemConfigTest, testRepeatedCheckpointsDoNotExhaustMaxDBSize) {
+    // Adapted from https://github.com/LadybugDB/ladybug/pull/925. A shadow file
+    // must not consume fresh VM frame groups on every checkpoint.
+    if (databasePath == "" || databasePath == ":memory:") {
+        GTEST_SKIP();
+    }
+    systemConfig->maxDBSize = 64 * 1024 * 1024;
+    auto db = std::make_unique<Database>(databasePath, *systemConfig);
+    auto con = std::make_unique<Connection>(db.get());
+    assertQuery(*con->query("CREATE NODE TABLE Node(id STRING, payload STRING, PRIMARY KEY(id))"));
+    const auto shadowPath = lbug::storage::StorageUtils::getShadowFilePath(databasePath);
+    for (auto i = 0; i < 50; ++i) {
+        auto res = con->query("MERGE (n:Node {id: 'node-" + std::to_string(i % 10) +
+                              "'}) ON CREATE SET n.payload = 'x' ON MATCH SET n.payload = 'x'");
+        ASSERT_TRUE(res->isSuccess()) << res->toString();
+        auto checkpoint = con->query("CHECKPOINT");
+        ASSERT_TRUE(checkpoint->isSuccess()) << checkpoint->toString();
+        ASSERT_FALSE(std::filesystem::exists(shadowPath));
+    }
+    // Also cover explicit checkpoints without intervening writes.
+    for (auto i = 0; i < 16; ++i) {
+        auto checkpoint = con->query("CHECKPOINT");
+        ASSERT_TRUE(checkpoint->isSuccess()) << checkpoint->toString();
+        ASSERT_FALSE(std::filesystem::exists(shadowPath));
+    }
+    con.reset();
+    db.reset();
+    db = std::make_unique<Database>(databasePath, *systemConfig);
+    con = std::make_unique<Connection>(db.get());
+    auto count = con->query("MATCH (n:Node) RETURN COUNT(*)");
+    ASSERT_TRUE(count->isSuccess()) << count->toString();
+    ASSERT_EQ(TestHelper::convertResultToString(*count), std::vector<std::string>{"10"});
 }
 
 TEST_F(SystemConfigTest, testBufferPoolSize) {

@@ -134,10 +134,8 @@ private:
     common::page_group_idx_t getNumPageGroups() const {
         return ceil(static_cast<double>(numPages) / common::StorageConstants::PAGE_GROUP_SIZE);
     }
-    // This function is intended to be used after a fileInfo is created and we want the file
-    // to have no pages and page locks. Should be called after ensuring that the buffer manager
-    // does not hold any of the pages of the file.
-    void resetToZeroPagesAndPageCapacity();
+    // Only for the shadow file, after all pages have been evicted.
+    void truncateForShadowReuse();
     void flushPageIfDirtyWithoutLock(common::page_idx_t pageIdx);
 
 private:
