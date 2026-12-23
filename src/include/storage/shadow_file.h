@@ -45,9 +45,9 @@ public:
     void applyShadowPages(main::ClientContext& context) const;
 
     void flushAll(main::ClientContext& context) const;
-    // Clear any buffer in the WAL writer. Also truncate the WAL file to 0 bytes.
+    // Evict and truncate shadow pages while retaining their frame groups.
     void clear(BufferManager& bm);
-    // Reset the WAL writer to nullptr, and remove the WAL file if it exists.
+    // Close and unlink the cleared file after checkpoint finalization.
     void reset();
 
     // Replay shadow page records from the shadow file to the original data file. This is used

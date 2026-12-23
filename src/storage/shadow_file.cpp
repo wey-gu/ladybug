@@ -156,20 +156,16 @@ void ShadowFile::flushAll(main::ClientContext& context) const {
 
 void ShadowFile::clear(BufferManager& bm) {
     KU_ASSERT(shadowingFH);
-    // TODO(Guodong): We should remove shadow file here. This requires changes:
-    // 1. We need to make shadow file not going through BM.
-    // 2. We need to remove fileHandles held in BM, so that BM only keeps FH for the data file.
     bm.removeFilePagesFromFrames(*shadowingFH);
-    shadowingFH->resetToZeroPagesAndPageCapacity();
+    shadowingFH->truncateForShadowReuse();
     shadowPagesMap.clear();
     shadowPageRecords.clear();
-    // Reserve header page.
-    shadowingFH->addNewPage();
 }
 
 void ShadowFile::reset() {
+    // The buffer manager owns the handle for the lifetime of the database.
+    // Close the old file before unlinking, but keep its frame groups for reuse.
     shadowingFH->resetFileInfo();
-    shadowingFH = nullptr;
     vfs->removeFileIfExists(shadowFilePath);
 }
 
@@ -177,10 +173,16 @@ FileHandle* ShadowFile::getOrCreateShadowingFH() {
     if (!shadowingFH) {
         shadowingFH = bm.getFileHandle(shadowFilePath,
             FileHandle::O_PERSISTENT_FILE_CREATE_NOT_EXISTS, vfs, nullptr);
-        if (shadowingFH->getNumPages() == 0) {
-            // Reserve the first page for the header.
-            shadowingFH->addNewPage();
-        }
+    } else if (!shadowingFH->getFileInfo()) {
+        // Recovery reads by path. Each checkpoint needs a fresh on-disk file
+        // with the same flags as O_PERSISTENT_FILE_CREATE_NOT_EXISTS.
+        shadowingFH->fileInfo = vfs->openFile(shadowFilePath,
+            FileOpenFlags(
+                FileFlags::WRITE | FileFlags::READ_ONLY | FileFlags::CREATE_IF_NOT_EXISTS),
+            nullptr);
+    }
+    if (shadowingFH->getNumPages() == 0) {
+        shadowingFH->addNewPage(); // Reserve the header on both first use and reopen.
     }
     return shadowingFH;
 }
