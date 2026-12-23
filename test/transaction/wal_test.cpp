@@ -2,9 +2,10 @@
 
 #include "api_test/api_test.h"
 #include "common/exception/runtime.h"
-#include "common/exception/storage.h"
+#include "common/types/uuid.h"
 #include "gmock/gmock.h"
 #include "storage/storage_utils.h"
+#include "storage/wal/malformed_wal.h"
 
 using namespace lbug::common;
 using namespace lbug::testing;
@@ -19,7 +20,8 @@ protected:
     }
 
     void testStrayWALFile(const std::function<void()>& setupNewDBFunc);
-    void setupChecksumMismatchTest(std::function<void(std::ofstream&)> corruptFunc);
+    enum class ChecksumTarget { Header, Body };
+    void setupChecksumMismatchTest(ChecksumTarget target);
 };
 
 TEST_F(WalTest, NoWALFile) {
@@ -129,7 +131,7 @@ TEST_F(WalTest, ShadowFileExistsWithEmptyWAL) {
     ASSERT_FALSE(std::filesystem::exists(shadowFilePath));
 }
 
-void WalTest::setupChecksumMismatchTest(std::function<void(std::ofstream&)> corruptFunc) {
+void WalTest::setupChecksumMismatchTest(ChecksumTarget target) {
     conn->query("CALL force_checkpoint_on_close=false");
     conn->query("BEGIN TRANSACTION;");
     conn->query("CREATE NODE TABLE test(id INT64 PRIMARY KEY, name STRING);");
@@ -139,37 +141,39 @@ void WalTest::setupChecksumMismatchTest(std::function<void(std::ofstream&)> corr
     conn->query("COMMIT;");
     auto walFilePath = lbug::storage::StorageUtils::getWALFilePath(databasePath);
     ASSERT_TRUE(std::filesystem::exists(walFilePath));
-    // rewrite part of the wal
-    std::ofstream file(walFilePath, std::ios_base::in | std::ios_base::out | std::ios_base::ate);
-    ASSERT_TRUE(std::filesystem::file_size(walFilePath) > 13);
-    corruptFunc(file);
+    // The header checksum follows the database ID and enableChecksums flag.
+    // The final byte belongs to the COMMIT record checksum. Flip a bit so the
+    // corruption is guaranteed even when the checksum happens to match a literal.
+    constexpr auto headerChecksum = sizeof(ku_uuid_t) + sizeof(bool);
+    const auto size = std::filesystem::file_size(walFilePath);
+    ASSERT_GT(size, headerChecksum + 2 * sizeof(uint64_t));
+    const auto offset =
+        static_cast<std::streamoff>(target == ChecksumTarget::Header ? headerChecksum : size - 1);
+    std::fstream file(walFilePath, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekg(offset);
+    char byte;
+    ASSERT_TRUE(file.get(byte));
+    file.seekp(offset);
+    file.put(static_cast<char>(byte ^ 1));
     file.close();
+    ASSERT_TRUE(file.good());
 }
 
-// Simulation of a corrupted WAL tail by changing some data, this should trigger a checksum failure
 TEST_F(WalTest, CorruptedWALChecksumMismatchInHeader) {
     if (inMemMode || systemConfig->checkpointThreshold == 0 || !systemConfig->enableChecksums) {
         GTEST_SKIP();
     }
     systemConfig->throwOnWalReplayFailure = true;
     createDBAndConn();
-    setupChecksumMismatchTest([](std::ofstream& walFileToCorrupt) {
-        walFileToCorrupt.seekp(10);
-        // 10 bytes in will be the database ID's checksum
-        walFileToCorrupt << "abc";
-    });
-    EXPECT_THROW(createDBAndConn();, lbug::common::StorageException);
+    setupChecksumMismatchTest(ChecksumTarget::Header);
+    EXPECT_THROW(createDBAndConn(), lbug::storage::WalChecksumMismatchException);
 }
 
 TEST_F(WalTest, CorruptedWALChecksumMismatchInHeaderNoThrow) {
     if (inMemMode || systemConfig->checkpointThreshold == 0 || !systemConfig->enableChecksums) {
         GTEST_SKIP();
     }
-    setupChecksumMismatchTest([](std::ofstream& walFileToCorrupt) {
-        walFileToCorrupt.seekp(10);
-        // 10 bytes in will be the database ID's checksum
-        walFileToCorrupt << "abc";
-    });
+    setupChecksumMismatchTest(ChecksumTarget::Header);
 
     // The replay shouldn't complete but shouldn't throw either
     createDBAndConn();
@@ -183,22 +187,21 @@ TEST_F(WalTest, CorruptedWALChecksumMismatchInBody) {
     }
     systemConfig->throwOnWalReplayFailure = true;
     createDBAndConn();
-    setupChecksumMismatchTest([](std::ofstream& walFileToCorrupt) {
-        walFileToCorrupt.seekp(30);
-        walFileToCorrupt << "abc";
-    });
-    EXPECT_THROW(createDBAndConn();, lbug::common::StorageException);
+    setupChecksumMismatchTest(ChecksumTarget::Body);
+    try {
+        createDBAndConn();
+        FAIL() << "Strict replay accepted an invalid COMMIT checksum";
+    } catch (const lbug::storage::MalformedWalException& error) {
+        ASSERT_TRUE(error.prefix.has_value());
+        EXPECT_EQ(error.prefix->reason, lbug::storage::WalPrefixStopReason::ChecksumMismatch);
+    }
 }
 
 TEST_F(WalTest, CorruptedWALChecksumMismatchInBodyNoThrow) {
     if (inMemMode || systemConfig->checkpointThreshold == 0 || !systemConfig->enableChecksums) {
         GTEST_SKIP();
     }
-    setupChecksumMismatchTest([](std::ofstream& walFileToCorrupt) {
-        walFileToCorrupt.seekp(10);
-        // 10 bytes in will be the database ID's checksum
-        walFileToCorrupt << "abc";
-    });
+    setupChecksumMismatchTest(ChecksumTarget::Body);
     // The replay shouldn't complete but shouldn't throw either
     createDBAndConn();
     auto result = conn->query("match (t:test) return count(*)");
