@@ -1,6 +1,7 @@
 #include "storage/index/hash_index.h"
 
 #include <bitset>
+#include <deque>
 
 #include "common/assert.h"
 #include "common/exception/message.h"
@@ -141,7 +142,9 @@ void HashIndex<T>::splitSlots(PageAllocator& pageAllocator, const Transaction* t
     auto overflowSlotIterator = oSlots->iter_mut();
     // The overflow slot iterators will hang if they access the same page
     // So instead buffer new overflow slots here and append them at the end
-    std::vector<OnDiskSlotType> newOverflowSlots;
+    // A later split can read a chain already in this buffer. Appending more
+    // slots must keep the originalSlot pointer valid throughout that split.
+    std::deque<OnDiskSlotType> newOverflowSlots;
 
     auto getNextOvfSlot = [&](slot_id_t nextOvfSlotId) {
         if (nextOvfSlotId >= oSlots->getNumElements()) {

@@ -15,6 +15,7 @@
 #include "main/connection.h"
 #include "main/database.h"
 #include "processor/result/flat_tuple.h"
+#include "storage/index/hash_index_utils.h"
 #include "storage/page_manager.h"
 #include "storage/storage_manager.h"
 #include "storage/table/column_chunk.h"
@@ -451,6 +452,77 @@ TEST_F(StringChunkScanTest, CorrectingOneAliasListPreservesOtherEntitiesAfterChe
     database = std::make_unique<main::Database>(databasePath, testConfig);
     conn = std::make_unique<main::Connection>(database.get());
     verify();
+}
+
+// Adapted from LadybugDB/ladybug#1513. One checkpoint splits a slot created earlier
+// in that same pass while its overflow chain is still buffered.
+TEST_F(StringChunkScanTest, SplitOfChainInNewOverflowSlotsKeepsKeysReachable) {
+    // The keys below are chosen for an index that starts at 16 slots, one 4 KiB page of them.
+    if (LBUG_PAGE_SIZE != 4096) {
+        GTEST_SKIP();
+    }
+    // Low hash bits 1100011 put the chained keys in slot 3 of a 16-slot sub-index, across a primary
+    // and an overflow slot. Growing that sub-index to 100 slots moves them to slot 35, then
+    // slot 99.
+    constexpr uint64_t chainedBits = 0b1100011;
+    constexpr uint64_t chainedMask = 0b1111111;
+    constexpr size_t numChained = 18;
+    constexpr size_t numOthers = 582;
+    std::vector<std::string> chained;
+    std::vector<std::string> others;
+    for (auto i = 0u; i < 2'000'000 && (chained.size() < numChained || others.size() < numOthers);
+         ++i) {
+        auto key = "long-enough-primary-key-" + std::to_string(i);
+        const auto hash = HashIndexUtils::hash(key);
+        if (HashIndexUtils::getHashIndexPosition(key) != 0) {
+            continue;
+        }
+        const auto isChained = (hash & chainedMask) == chainedBits;
+        auto& keys = isChained ? chained : others;
+        if (keys.size() < (isChained ? numChained : numOthers)) {
+            keys.push_back(std::move(key));
+        }
+    }
+    ASSERT_EQ(chained.size(), numChained);
+    ASSERT_EQ(others.size(), numOthers);
+    const auto createNodes = [&](const std::vector<std::string>& keys) {
+        std::string list;
+        for (const auto& key : keys) {
+            list += "'" + key + "',";
+        }
+        list.pop_back();
+        ASSERT_TRUE(conn->query("UNWIND [" + list + "] AS k CREATE (:t {id: k});")->isSuccess());
+    };
+
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE t(id STRING PRIMARY KEY);")->isSuccess());
+    ASSERT_NO_FATAL_FAILURE(createNodes(chained));
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    ASSERT_NO_FATAL_FAILURE(createNodes(others));
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+
+    conn.reset();
+    database.reset();
+    database = std::make_unique<main::Database>(databasePath, testConfig);
+    conn = std::make_unique<main::Connection>(database.get());
+    auto scan = conn->query("MATCH (n:t) RETURN count(n)");
+    ASSERT_TRUE(scan->isSuccess());
+    ASSERT_EQ(scan->getNext()->getValue(0)->getValue<int64_t>(),
+        static_cast<int64_t>(numChained + numOthers));
+    for (const auto* keys : {&chained, &others}) {
+        for (const auto& key : *keys) {
+            auto result = conn->query("MATCH (n:t {id: '" + key + "'}) RETURN count(n);");
+            ASSERT_TRUE(result->isSuccess()) << result->toString();
+            EXPECT_EQ(result->getNext()->getValue(0)->getValue<int64_t>(), 1) << key;
+        }
+    }
+    for (const auto& key : chained) {
+        auto duplicate = conn->query("CREATE (:t {id: '" + key + "'})");
+        EXPECT_FALSE(duplicate->isSuccess()) << key;
+    }
+    auto after = conn->query("MATCH (n:t) RETURN count(n)");
+    ASSERT_TRUE(after->isSuccess());
+    EXPECT_EQ(after->getNext()->getValue(0)->getValue<int64_t>(),
+        static_cast<int64_t>(numChained + numOthers));
 }
 
 } // namespace testing
