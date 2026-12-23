@@ -109,7 +109,8 @@ TEST_F(SystemConfigTest, testRepeatedCheckpointsDoNotExhaustMaxDBSize) {
     const auto shadowPath = lbug::storage::StorageUtils::getShadowFilePath(databasePath);
     for (auto i = 0; i < 50; ++i) {
         auto res = con->query("MERGE (n:Node {id: 'node-" + std::to_string(i % 10) +
-                              "'}) ON CREATE SET n.payload = 'x' ON MATCH SET n.payload = 'x'");
+                              "'}) ON CREATE SET n.payload = 'initial' ON MATCH SET n.payload = '" +
+                              std::to_string(i / 10) + "'");
         ASSERT_TRUE(res->isSuccess()) << res->toString();
         auto checkpoint = con->query("CHECKPOINT");
         ASSERT_TRUE(checkpoint->isSuccess()) << checkpoint->toString();
@@ -128,6 +129,9 @@ TEST_F(SystemConfigTest, testRepeatedCheckpointsDoNotExhaustMaxDBSize) {
     auto count = con->query("MATCH (n:Node) RETURN COUNT(*)");
     ASSERT_TRUE(count->isSuccess()) << count->toString();
     ASSERT_EQ(TestHelper::convertResultToString(*count), std::vector<std::string>{"10"});
+    auto latest = con->query("MATCH (n:Node) WHERE n.payload = '4' RETURN COUNT(*)");
+    ASSERT_TRUE(latest->isSuccess()) << latest->toString();
+    ASSERT_EQ(TestHelper::convertResultToString(*latest), std::vector<std::string>{"10"});
 }
 
 TEST_F(SystemConfigTest, testBufferPoolSize) {
