@@ -1,0 +1,489 @@
+// Regression tests for high-risk upstream LadybugDB/ladybug storage bugfixes backported to
+// rust_Port (storage version 39, format-preserving).
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include "common/constants.h"
+#include "common/exception/storage.h"
+#include "common/types/types.h"
+#include "gtest/gtest.h"
+#include "main/connection.h"
+#include "main/database.h"
+#include "processor/result/flat_tuple.h"
+#include "storage/buffer_manager/page_state.h"
+#include "storage/compression/compression.h"
+#include "storage/compression/float_compression.h"
+#include "storage/disk_array_collection.h"
+#include "storage/page_manager.h"
+#include "storage/storage_manager.h"
+#include "storage/table/column.h"
+#include "storage/table/column_chunk.h"
+#include "storage/table/column_chunk_data.h"
+#include "storage/table/column_chunk_metadata.h"
+#include "storage/table/dictionary_chunk.h"
+
+using namespace lbug::common;
+using namespace lbug::storage;
+
+namespace lbug {
+namespace testing {
+namespace {
+
+class UpstreamStorageBackportsTest : public ::testing::Test {
+public:
+    void SetUp() override {
+        const auto uniqueSuffix =
+            std::to_string(std::random_device{}()) + "-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto candidate = std::filesystem::temp_directory_path() /
+                               ("lbug-upstream-backports-" + uniqueSuffix);
+        ASSERT_TRUE(std::filesystem::create_directory(candidate));
+        testDirectory = candidate;
+        databasePath = (testDirectory / "graph.lbug").string();
+        reopen();
+    }
+
+    void TearDown() override {
+        conn.reset();
+        database.reset();
+        std::error_code error;
+        if (!testDirectory.empty()) {
+            std::filesystem::remove_all(testDirectory, error);
+        }
+    }
+
+protected:
+    void reopen() {
+        conn.reset();
+        database.reset();
+        database = std::make_unique<main::Database>(databasePath, testConfig);
+        conn = std::make_unique<main::Connection>(database.get());
+    }
+
+    void execOk(const std::string& query) {
+        auto res = conn->query(query);
+        ASSERT_TRUE(res->isSuccess()) << "Query failed: " << query << "\n"
+                                      << res->getErrorMessage();
+    }
+
+    std::vector<std::string> queryRows(const std::string& query) {
+        auto res = conn->query(query);
+        EXPECT_TRUE(res->isSuccess()) << "Query failed: " << query << "\n"
+                                      << res->getErrorMessage();
+        std::vector<std::string> rows;
+        if (!res->isSuccess()) {
+            return rows;
+        }
+        while (res->hasNext()) {
+            rows.push_back(res->getNext()->toString());
+        }
+        return rows;
+    }
+
+    std::unique_ptr<main::Database> database;
+    std::unique_ptr<main::Connection> conn;
+    std::string databasePath;
+    std::filesystem::path testDirectory;
+    main::SystemConfig testConfig{64 * 1024 * 1024 /*bufferPoolSize*/, 2 /*maxNumThreads*/};
+};
+
+// Backport regression for LadybugDB/ladybug#1786 (1437dd4f1c + fd8fb41ffd):
+// collectPersistentUpdatesInRegion passed rightCSROffset - leftCSROffset + 1 instead of
+// rightCSROffset - leftCSROffset, flagging empty CSR regions before an updated rel and
+// repacking CSR offsets without rewriting untouched columns.
+TEST_F(UpstreamStorageBackportsTest, CsrRelSetBeforeEmptyRegionsPreservesOtherRels) {
+    execOk("CREATE NODE TABLE Src (id INT64, PRIMARY KEY (id));");
+    execOk("CREATE NODE TABLE Dst (id INT64, PRIMARY KEY (id));");
+    execOk("CREATE REL TABLE E (FROM Src TO Dst, valid_from TIMESTAMP, valid_until TIMESTAMP);");
+    execOk("UNWIND range(0, 4095) AS i CREATE (:Src {id: i});");
+    execOk("CREATE (:Dst {id: 1}), (:Dst {id: 2});");
+    // Src 2048 and 3072 are the first nodes of CSR leaf regions 2 and 3; regions 0 and 1 are empty.
+    execOk("MATCH (a:Src {id: 2048}), (b:Dst {id: 1}) "
+           "CREATE (a)-[:E {valid_from: timestamp('2025-03-01 10:00:00')}]->(b);");
+    execOk("MATCH (a:Src {id: 3072}), (b:Dst {id: 2}) "
+           "CREATE (a)-[:E {valid_from: timestamp('2025-04-01 10:00:00')}]->(b);");
+    execOk("CHECKPOINT;");
+    execOk("MATCH (a:Src {id: 2048})-[r:E]->(b:Dst {id: 1}) "
+           "SET r.valid_until = timestamp('2026-12-04 01:35:00');");
+    execOk("CHECKPOINT;");
+
+    const std::vector<std::string> expected = {
+        "2048|1|2025-03-01 10:00:00|2026-12-04 01:35:00\n",
+        "3072|2|2025-04-01 10:00:00|\n",
+    };
+    const std::string fwdQuery =
+        "MATCH (a:Src)-[r:E]->(b:Dst) HINT (a JOIN r) JOIN b "
+        "RETURN a.id, b.id, r.valid_from, r.valid_until ORDER BY a.id;";
+    const std::string bwdQuery =
+        "MATCH (a:Src)-[r:E]->(b:Dst) HINT (b JOIN r) JOIN a "
+        "RETURN a.id, b.id, r.valid_from, r.valid_until ORDER BY a.id;";
+    EXPECT_EQ(queryRows(fwdQuery), expected);
+    EXPECT_EQ(queryRows(bwdQuery), expected);
+
+    reopen();
+    EXPECT_EQ(queryRows(fwdQuery), expected);
+    EXPECT_EQ(queryRows(bwdQuery), expected);
+}
+
+// Backport regression for LadybugDB/ladybug 4ca22377b8:
+// Column::updateStatistics used `else if` for min after updating max, so a single checkpointed
+// write that widened both min and max left min stale and caused zone-map pruning to skip rows.
+TEST_F(UpstreamStorageBackportsTest, ZoneMapUpdateWidensBothMinAndMaxBounds) {
+    execOk("CREATE NODE TABLE T(id INT64 PRIMARY KEY, v INT64, d DOUBLE);");
+    execOk("CREATE (:T {id: 1, v: 1, d: 1.5}), (:T {id: 2, v: 1000, d: 1000.5});");
+    execOk("CHECKPOINT;");
+    execOk("MATCH (t:T) SET t.v = CASE WHEN t.id = 1 THEN 0 ELSE 1023 END, "
+           "t.d = CASE WHEN t.id = 1 THEN -0.5 ELSE 2000.5 END;");
+    execOk("CHECKPOINT;");
+
+    EXPECT_EQ(queryRows("MATCH (t:T) WHERE t.v = 0 RETURN t.id;"),
+        (std::vector<std::string>{"1\n"}));
+    EXPECT_EQ(queryRows("MATCH (t:T) WHERE t.v < 1 RETURN t.id;"),
+        (std::vector<std::string>{"1\n"}));
+    EXPECT_EQ(queryRows("MATCH (t:T) WHERE t.v = 1023 RETURN t.id;"),
+        (std::vector<std::string>{"2\n"}));
+    EXPECT_EQ(queryRows("MATCH (t:T) WHERE t.d < 0.0 RETURN t.id;"),
+        (std::vector<std::string>{"1\n"}));
+    EXPECT_EQ(queryRows("MATCH (t:T) WHERE t.d > 1500.0 RETURN t.id;"),
+        (std::vector<std::string>{"2\n"}));
+}
+
+// Backport regression for LadybugDB/ladybug#1540 (dfb5310ff5):
+// patchFloatExceptions queried the selection filter with startOffsetInResult + exceptionOffset
+// instead of read-relative exceptionOffset, leaving exceptions in later segments as 0.0.
+TEST_F(UpstreamStorageBackportsTest, AlpExceptionsUnderFilteredCrossSegmentScan) {
+    auto* mm = database->getMemoryManager();
+    auto* sm = database->getStorageManager();
+    PageManager pageManager{sm->getDataFH()};
+    Column col{"alp_v", LogicalType::DOUBLE(), sm->getDataFH(), mm, &sm->getShadowFile(),
+        true /*enableCompression*/, false /*requireNullColumn*/};
+
+    // Build two ALP-compressed segments (512 values each) where segment 1 has an ALP exception
+    // at local offset 10 (combined offset 522).
+    auto makeAlpSegment = [&](bool withExceptionAt10) {
+        auto seg = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::DOUBLE(),
+            true /*enableCompression*/, 512, ResidencyState::IN_MEMORY, false /*hasNullData*/);
+        for (uint64_t i = 0; i < 512; ++i) {
+            double val = static_cast<double>(i + 1) * 0.5;
+            if (withExceptionAt10 && i == 10) {
+                val = 0.015123456789123;
+            }
+            seg->setValue<double>(val, i);
+        }
+        seg->setNumValues(512);
+        seg->flush(pageManager);
+        return seg;
+    };
+
+    auto seg0 = makeAlpSegment(false);
+    auto seg1 = makeAlpSegment(true);
+    ASSERT_EQ(seg1->getMetadata().compMeta.compression, CompressionType::ALP);
+    ASSERT_GT(seg1->getMetadata().compMeta.floatMetadata()->exceptionCount, 0u);
+
+    ChunkState state;
+    state.column = &col;
+    state.segmentStates.resize(2);
+    seg0->initializeScanState(state.segmentStates[0], &col);
+    seg1->initializeScanState(state.segmentStates[1], &col);
+
+    // Scan offsets [500, 540) across the segment boundary (seg0: 12 values -> startOffsetInResult=12
+    // for seg1). Select position 22 in the result vector (offset 522 = seg1 local offset 10).
+    auto chunkState = std::make_shared<DataChunkState>();
+    ValueVector result{LogicalType::DOUBLE(), mm, chunkState};
+    auto& sel = chunkState->getSelVectorUnsafe();
+    sel.getMutableBuffer()[0] = 22;
+    sel.setToFiltered(1);
+    // Pre-fill slot 22 with 0.0 to detect unpatched ALP exception.
+    result.setValue<double>(0.0, 22);
+
+    col.scan(state, 500 /*startRow*/, 40 /*numRows*/, &result, 0 /*offsetInVector*/);
+    EXPECT_DOUBLE_EQ(result.getValue<double>(22), 0.015123456789123);
+}
+
+// Backport regression for LadybugDB/ladybug#1043 (c8ed6c266c) and #1447 (da7ee5af36 + 435a27c94a):
+// Float chunks containing NaN or mixed -0.0/0.0, and integer chunks with mismatched min==max,
+// must never collapse to CONSTANT compression.
+TEST_F(UpstreamStorageBackportsTest, FloatNaNAndNegativeZeroSurviveCheckpoint) {
+    execOk("CREATE NODE TABLE T(k INT64, d DOUBLE, PRIMARY KEY(k));");
+    execOk("COPY T FROM (UNWIND range(1, 5) AS k RETURN k, "
+           "CASE WHEN k = 1 THEN CAST('nan' AS DOUBLE) ELSE k * 1.5 END AS d);");
+    execOk("CHECKPOINT;");
+    reopen();
+    auto rows = queryRows("MATCH (t:T) RETURN t.k, t.d ORDER BY t.k;");
+    ASSERT_EQ(rows.size(), 5u);
+    EXPECT_EQ(rows[1], "2|3.000000\n");
+    EXPECT_EQ(rows[2], "3|4.500000\n");
+    EXPECT_EQ(rows[3], "4|6.000000\n");
+    EXPECT_EQ(rows[4], "5|7.500000\n");
+
+    execOk("CREATE NODE TABLE R(k INT64, d DOUBLE, PRIMARY KEY(k));");
+    execOk("COPY R FROM (UNWIND range(1, 5) AS k RETURN k, "
+           "CASE WHEN k = 3 THEN CAST('nan' AS DOUBLE) ELSE 5.0 END AS d);");
+    execOk("CHECKPOINT;");
+    reopen();
+    auto rRows = queryRows("MATCH (t:R) RETURN t.k, t.d ORDER BY t.k;");
+    ASSERT_EQ(rRows.size(), 5u);
+    EXPECT_EQ(rRows[0], "1|5.000000\n");
+    EXPECT_TRUE(rRows[2].find("nan") != std::string::npos ||
+                rRows[2].find("NaN") != std::string::npos)
+        << "Expected NaN at row 3, got: " << rRows[2];
+
+    // Direct metadata test for mixed -0.0 and +0.0 (equal under ==, distinct bitwise).
+    const std::vector<double> mixedZero = {-0.0, 0.0, -0.0, 0.0};
+    const std::span<const uint8_t> zeroBytes{
+        reinterpret_cast<const uint8_t*>(mixedZero.data()), mixedZero.size() * sizeof(double)};
+    auto floatAlg = std::make_shared<FloatCompression<double>>();
+    const auto zeroMeta = GetCompressionMetadata(floatAlg, LogicalType::DOUBLE())(
+        zeroBytes, mixedZero.size(), StorageValue(0.0), StorageValue(0.0));
+    EXPECT_NE(zeroMeta.compMeta.compression, CompressionType::CONSTANT);
+
+    // Direct metadata test for forced false-constant integer (gh-1447).
+    const std::vector<uint8_t> nonConstBytes = {7, 7, 7, 9, 7};
+    auto intAlg = std::make_shared<IntegerBitpacking<uint8_t>>();
+    const auto intMeta = GetCompressionMetadata(intAlg, LogicalType::UINT8())(
+        nonConstBytes, nonConstBytes.size(), StorageValue(uint8_t{7}), StorageValue(uint8_t{7}));
+    EXPECT_EQ(intMeta.compMeta.compression, CompressionType::UNCOMPRESSED);
+    EXPECT_GT(intMeta.getNumPages(), 0u);
+}
+
+// Backport regression for LadybugDB/ladybug#1162 (34042ac724) and mem#7371:
+// Checkpointing node/rel tables after dropping a middle column indexed positional checkpoint
+// arrays by columnID instead of loop index i.
+TEST_F(UpstreamStorageBackportsTest, CheckpointInsertUpdateAndRelAfterDropMiddleColumn) {
+    execOk("CREATE NODE TABLE P(id INT64 PRIMARY KEY, a INT64, b INT64, c STRING);");
+    execOk("CREATE (:P {id: 1, a: 1, b: 1, c: 'one'});");
+    execOk("CHECKPOINT;");
+    execOk("ALTER TABLE P DROP a;");
+    execOk("CREATE (:P {id: 2, b: 2, c: 'two'});");
+    execOk("MATCH (p:P {id: 1}) SET p.b = 10, p.c = 'ten';");
+    execOk("CHECKPOINT;");
+    reopen();
+    EXPECT_EQ(queryRows("MATCH (p:P) RETURN p.id, p.b, p.c ORDER BY p.id;"),
+        (std::vector<std::string>{"1|10|ten\n", "2|2|two\n"}));
+
+    // Also test relationship table with dropped middle property.
+    execOk("CREATE REL TABLE K(FROM P TO P, a INT64, b INT64, c STRING);");
+    execOk("CREATE (:P {id: 3, b: 3, c: 'three'});");
+    execOk("MATCH (x:P {id: 1}), (y:P {id: 2}) CREATE (x)-[:K {a: 1, b: 1, c: 'one'}]->(y);");
+    execOk("CHECKPOINT;");
+    execOk("ALTER TABLE K DROP a;");
+    execOk("MATCH (x:P {id: 2}), (y:P {id: 3}) CREATE (x)-[:K {b: 2, c: 'two'}]->(y);");
+    execOk("MATCH ()-[k:K]->() WHERE k.b = 1 SET k.c = 'uno';");
+    execOk("CHECKPOINT;");
+    reopen();
+    EXPECT_EQ(queryRows("MATCH (x:P)-[k:K]->(y:P) RETURN x.id, y.id, k.b, k.c ORDER BY x.id;"),
+        (std::vector<std::string>{"1|2|1|uno\n", "2|3|2|two\n"}));
+
+    // Also test flushEmpty after deleting all rows post-DROP COLUMN.
+    execOk("MATCH (p:P) DETACH DELETE p;");
+    execOk("CHECKPOINT;");
+    execOk("CREATE (:P {id: 4, b: 4, c: 'four'});");
+    execOk("CHECKPOINT;");
+    reopen();
+    EXPECT_EQ(queryRows("MATCH (p:P) RETURN p.id, p.b, p.c;"),
+        (std::vector<std::string>{"4|4|four\n"}));
+}
+
+// Backport regression for LadybugDB/ladybug#992 (5fa9a95c64 + 2f956e7504):
+// Corrupt string dictionary offsets must fail closed with StorageException in Release builds
+// instead of underflowing unsigned length subtraction.
+TEST_F(UpstreamStorageBackportsTest, DictionaryChunkRejectsNonMonotonicAndOutOfRangeOffsets) {
+    auto* mm = database->getMemoryManager();
+    auto dict = std::make_unique<DictionaryChunk>(*mm, 8 /*capacity*/, true /*enableCompression*/,
+        ResidencyState::IN_MEMORY);
+    dict->appendString("hello");
+    dict->appendString("world");
+    EXPECT_TRUE(dict->sanityCheck());
+    EXPECT_EQ(dict->getStringLength(0), 5u);
+    EXPECT_EQ(dict->getString(1), std::string_view("world"));
+
+    // Corrupt offset[1] to be smaller than offset[0] (non-monotonic -> would underflow).
+    dict->getOffsetChunk()->setValue<DictionaryChunk::string_offset_t>(7, 0);
+    dict->getOffsetChunk()->setValue<DictionaryChunk::string_offset_t>(3, 1);
+    EXPECT_FALSE(dict->sanityCheck());
+    EXPECT_THROW((void)dict->getStringLength(0), StorageException);
+    EXPECT_THROW((void)dict->getString(0), StorageException);
+
+    // Out-of-bounds index must throw StorageException.
+    EXPECT_THROW((void)dict->getStringLength(2), StorageException);
+    EXPECT_THROW((void)dict->getString(2), StorageException);
+}
+
+// Backport regression for LadybugDB/ladybug c20f0dd66e:
+// DiskArrayCollection::addDiskArray() used `numHeaders % NUM_HEADERS_PER_PAGE` instead of
+// `oldSize / NUM_HEADERS_PER_PAGE`, placing array 0 on page 1 instead of page 0.
+TEST_F(UpstreamStorageBackportsTest, DiskArrayCollectionPlacesHeadersOnSequentialPages) {
+    auto* sm = database->getStorageManager();
+    auto* dataFH = sm->getDataFH();
+    auto& shadowFile = sm->getShadowFile();
+    auto* pageManager = dataFH->getPageManager();
+
+    DiskArrayCollection collection{*dataFH, shadowFile};
+    const auto id0 = collection.addDiskArray();
+    const auto id1 = collection.addDiskArray();
+    ASSERT_EQ(id0, 0u);
+    ASSERT_EQ(id1, 1u);
+
+    auto arr0 = collection.getDiskArray<uint64_t>(0);
+    auto arr1 = collection.getDiskArray<uint64_t>(1);
+    EXPECT_EQ(arr0->getNumElements(), 0u);
+    EXPECT_EQ(arr1->getNumElements(), 0u);
+
+    const auto firstHeaderPage = pageManager->allocatePage();
+    const auto pagesBeforeCheckpoint = dataFH->getNumPages();
+    collection.checkpoint(firstHeaderPage, *pageManager);
+    collection.checkpointInMemory();
+    // Two disk arrays easily fit on a single HeaderPage; checkpoint must not allocate extra
+    // header pages because of the old `numHeaders % NUM_HEADERS_PER_PAGE` bug.
+    EXPECT_EQ(dataFH->getNumPages(), pagesBeforeCheckpoint);
+    shadowFile.flushAll(*conn->getClientContext());
+    shadowFile.applyShadowPages(*conn->getClientContext());
+
+    // Reopen collection from disk: page 0 must contain both headers.
+    DiskArrayCollection reopened{*dataFH, shadowFile, firstHeaderPage};
+    EXPECT_NO_THROW((void)reopened.getDiskArray<uint64_t>(0));
+    EXPECT_NO_THROW((void)reopened.getDiskArray<uint64_t>(1));
+}
+
+// Backport regression for LadybugDB/ladybug 7e4248202e + eff87c1e1a:
+// 1. PageState::spinLock passed oldStateAndVersion by value to tryLock, causing an infinite loop
+//    if the state/version changed once.
+// 2. PageState::resetToEvicted() zeroed the version instead of incrementing it (ABA risk).
+TEST_F(UpstreamStorageBackportsTest, PageStateResetIncrementsVersionAndSpinLockUnblocks) {
+    PageState state;
+    const auto initial = state.getStateAndVersion();
+    ASSERT_TRUE(state.tryLock(initial));
+    state.unlock();
+    const auto unlocked = state.getStateAndVersion();
+    ASSERT_TRUE(state.tryLock(unlocked));
+    const auto versionBeforeEvict = PageState::getVersion(state.getStateAndVersion());
+    state.resetToEvicted();
+    const auto afterEvict = state.getStateAndVersion();
+    EXPECT_EQ(PageState::getState(afterEvict), PageState::EVICTED);
+    EXPECT_EQ(PageState::getVersion(afterEvict), versionBeforeEvict + 1);
+
+#if !defined(_WIN32)
+    // Run spinLock under a 2-second alarm in a forked child so the unfixed livelock fails fast
+    // instead of hanging the test runner.
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        alarm(2);
+        PageState s;
+        const auto stale = s.getStateAndVersion();
+        // Bump version so `stale` no longer matches current stateAndVersion.
+        if (!s.tryLock(stale)) {
+            _exit(2);
+        }
+        s.unlock();
+        // With the bug, spinLock(stale) passes `stale` by value to tryLock and loops forever.
+        // With the fix, compare_exchange_strong updates local oldStateAndVersion and acquires lock.
+        s.spinLock(stale);
+        s.unlock();
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "PageState::spinLock livelocked or crashed (status=" << status << ")";
+#endif
+}
+
+// Backport regression for LadybugDB/ladybug a0063158d2:
+// MERGE with multiple ON MATCH SET clauses on the same rel dropped the second mapping in
+// executorInfo, causing the second SET executor to read a garbage rel ID.
+TEST_F(UpstreamStorageBackportsTest, MergeMultipleOnMatchSetSameRel) {
+    execOk("CREATE NODE TABLE N(id INT64 PRIMARY KEY);");
+    execOk("CREATE REL TABLE R(FROM N TO N, a INT64, b INT64);");
+    execOk("CREATE (:N {id: 1}), (:N {id: 2});");
+    execOk("UNWIND [1, 1] AS x "
+           "MATCH (u:N {id: 1}), (v:N {id: 2}) "
+           "MERGE (u)-[r:R]->(v) "
+           "ON CREATE SET r.a = 10, r.b = 20 "
+           "ON MATCH SET r.a = 30, r.b = 40;");
+    EXPECT_EQ(queryRows("MATCH (:N {id: 1})-[r:R]->(:N {id: 2}) RETURN r.a, r.b;"),
+        (std::vector<std::string>{"30|40\n"}));
+}
+
+// Backport regression for LadybugDB/ladybug#1778 (6c72252224):
+// Deleting a target node of a forward-only rel table while the transaction holds an uncommitted
+// rel segfaulted instead of throwing the direction error.
+TEST_F(UpstreamStorageBackportsTest, DeleteNodeWithUncommittedForwardOnlyRelThrowsInsteadOfCrash) {
+    execOk("CREATE NODE TABLE N(id INT64 PRIMARY KEY);");
+    execOk("CREATE REL TABLE FwdRel(FROM N TO N) WITH (storage_direction = 'fwd');");
+    execOk("CREATE (:N {id: 1}), (:N {id: 2});");
+    execOk("BEGIN TRANSACTION;");
+    execOk("MATCH (a:N {id: 1}), (b:N {id: 2}) CREATE (a)-[:FwdRel]->(b);");
+    auto res = conn->query("MATCH (b:N {id: 2}) DELETE b;");
+    EXPECT_FALSE(res->isSuccess());
+    EXPECT_NE(res->getErrorMessage().find("bwd"), std::string::npos)
+        << "Unexpected error: " << res->getErrorMessage();
+}
+
+// Backport regression for LadybugDB/ladybug#1053 (bcf3fb4f16):
+// NodeGroup::delete_ must hold chunkedGroups lock while deleting so concurrent scans cannot see
+// deletionStatus before deletionVersions are allocated.
+TEST_F(UpstreamStorageBackportsTest, NodeGroupDeleteConcurrentWithScan) {
+    execOk("CREATE NODE TABLE Person(id INT64 PRIMARY KEY);");
+    execOk("UNWIND range(1, 2048) AS i CREATE (:Person {id: i});");
+    execOk("CHECKPOINT;");
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::mutex failureMtx;
+    std::string failure;
+    auto recordFailure = [&](std::string msg) {
+        std::lock_guard<std::mutex> guard(failureMtx);
+        if (failure.empty()) {
+            failure = std::move(msg);
+        }
+        failed.store(true);
+    };
+
+    std::thread reader([&] {
+        main::Connection scanConn(database.get());
+        while (!stop.load()) {
+            auto res = scanConn.query("MATCH (p:Person) RETURN count(*);");
+            if (!res->isSuccess()) {
+                recordFailure(res->getErrorMessage());
+                return;
+            }
+            const auto count = res->getNext()->getValue(0)->getValue<int64_t>();
+            if (count != 2048) {
+                recordFailure("Expected count 2048, got " + std::to_string(count));
+                return;
+            }
+        }
+    });
+
+    for (int round = 0; round < 30 && !failed.load(); ++round) {
+        execOk("BEGIN TRANSACTION;");
+        execOk("MATCH (p:Person) WHERE p.id <= 64 DELETE p;");
+        execOk("ROLLBACK;");
+    }
+    stop.store(true);
+    reader.join();
+    EXPECT_FALSE(failed.load()) << failure;
+}
+
+} // namespace
+} // namespace testing
+} // namespace lbug

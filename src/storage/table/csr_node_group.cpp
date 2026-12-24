@@ -545,8 +545,8 @@ void CSRNodeGroup::checkpointInMemAndOnDisk(const UniqLock& lock, NodeGroupCheck
         persistentChunkGroup = nullptr;
     } else {
         KU_ASSERT(csrState.newHeader->sanityCheck());
-        for (const auto columnID : csrState.columnIDs) {
-            checkpointColumn(lock, columnID, csrState, regionsToCheckpoint);
+        for (auto i = 0u; i < csrState.columnIDs.size(); i++) {
+            checkpointColumn(lock, i, csrState, regionsToCheckpoint);
         }
         checkpointCSRHeaderColumns(csrState);
         persistentChunkGroup = createNewPersistentChunkGroup(
@@ -582,16 +582,40 @@ void CSRNodeGroup::redistributeCSRRegions(const CSRNodeGroupCheckpointState& csr
     csrState.newHeader->finalizeCSRRegionEndOffsets(rightCSROffsetOfRegions);
 }
 
-void CSRNodeGroup::checkpointColumn(const UniqLock& lock, column_id_t columnID,
+// Repacking may move a gap, but no list may change its rows.
+[[maybe_unused]] static bool keepsCSRLists(const InMemChunkedCSRHeader& oldHeader,
+    const InMemChunkedCSRHeader& newHeader, const CSRRegion& region) {
+    for (auto nodeOffset = region.leftNodeOffset; nodeOffset <= region.rightNodeOffset;
+         nodeOffset++) {
+        const auto length = oldHeader.getCSRLength(nodeOffset);
+        if (length != newHeader.getCSRLength(nodeOffset)) {
+            return false;
+        }
+        if (length > 0 &&
+            oldHeader.getStartCSROffset(nodeOffset) != newHeader.getStartCSROffset(nodeOffset)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CSRNodeGroup::checkpointColumn(const UniqLock& lock, idx_t columnIdx,
     const CSRNodeGroupCheckpointState& csrState, const std::vector<CSRRegion>& regions) const {
+    // csrState.columns and CSRRegion::hasUpdates are positional; the persistent group is indexed
+    // by column ID.
+    const auto columnID = csrState.columnIDs[columnIdx];
+    auto* column = csrState.columns[columnIdx];
     std::vector<ChunkCheckpointState> chunkCheckpointStates;
     chunkCheckpointStates.reserve(regions.size());
     for (auto& region : regions) {
-        if (!region.needCheckpointColumn(columnID)) {
-            // Skip checkpoint for the column if it has no changes in the region.
+        if (!region.needCheckpointColumn(columnIdx)) {
+            // Skip checkpoint for the column if it has no changes in the region. Its rows stay
+            // where they are, so the region's lists must not have moved.
+            KU_ASSERT(keepsCSRLists(*csrState.oldHeader, *csrState.newHeader, region));
             continue;
         }
-        auto regionCheckpointStates = checkpointColumnInRegion(lock, columnID, csrState, region);
+        auto regionCheckpointStates =
+            checkpointColumnInRegion(lock, columnID, column, csrState, region);
         // If there are no rows to write for the region, we don't aggressively reclaim the space in
         // the region, but keep deleted rows as gaps. This can happen when all rows are deleted
         // within the region.
@@ -599,7 +623,7 @@ void CSRNodeGroup::checkpointColumn(const UniqLock& lock, column_id_t columnID,
             chunkCheckpointStates.push_back(std::move(regionCheckpointState));
         }
     }
-    persistentChunkGroup->getColumnChunk(columnID).checkpoint(*csrState.columns[columnID],
+    persistentChunkGroup->getColumnChunk(columnID).checkpoint(*column,
         std::move(chunkCheckpointStates), csrState.pageAllocator);
 }
 
@@ -806,14 +830,13 @@ static void fillCSRGaps(CheckpointReadCursor& readCursor, CheckpointWriteCursor&
 }
 
 std::vector<ChunkCheckpointState> CSRNodeGroup::checkpointColumnInRegion(const UniqLock& lock,
-    column_id_t columnID, const CSRNodeGroupCheckpointState& csrState,
+    column_id_t columnID, Column* column, const CSRNodeGroupCheckpointState& csrState,
     const CSRRegion& region) const {
     const auto leftCSROffset = csrState.oldHeader->getStartCSROffset(region.leftNodeOffset);
     KU_ASSERT(leftCSROffset == csrState.newHeader->getStartCSROffset(region.leftNodeOffset));
     const auto rightCSROffset = csrState.oldHeader->getEndCSROffset(region.rightNodeOffset);
     const auto numOldRowsInRegion = rightCSROffset - leftCSROffset;
 
-    Column* column = csrState.columns[columnID];
     LazySegmentScanner oldChunkScanner{*csrState.mm, column->getDataType().copy(),
         enableCompression};
     auto chunkState = scanCommittedUpdates(persistentChunkGroup->getColumnChunk(columnID), column,
@@ -963,7 +986,7 @@ void CSRNodeGroup::collectPersistentUpdatesInRegion(CSRRegion& region,
     for (auto i = 0u; i < csrState.columnIDs.size(); i++) {
         auto columnID = csrState.columnIDs[i];
         if (persistentChunkGroup->hasAnyUpdates(&DUMMY_CHECKPOINT_TRANSACTION, columnID,
-                leftCSROffset, rightCSROffset - leftCSROffset + 1)) {
+                leftCSROffset, rightCSROffset - leftCSROffset)) {
             region.hasUpdates[i] = true;
         }
     }
@@ -1142,6 +1165,14 @@ std::vector<CSRRegion> CSRNodeGroup::mergeRegionsToCheckpoint(
     while (leafRegionIdx < numLeafRegions) {
         auto region = leafRegions[leafRegionIdx];
         if (!region.needCheckpoint()) {
+            leafRegionIdx++;
+            continue;
+        }
+        if (!region.hasDeletionsOrInsertions()) {
+            // Updates don't change the region's size, so it never needs a wider region, and its
+            // lists must keep their rows: checkpointColumn rewrites only its updated columns. A
+            // later region that does grow may still absorb it below, with every column rewritten.
+            mergedRegions.push_back(region);
             leafRegionIdx++;
             continue;
         }

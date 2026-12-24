@@ -114,9 +114,15 @@ bool RelTableData::update(Transaction* transaction, ValueVector& boundNodeIDVect
         return false;
     }
     const auto [source, rowIdx] = findMatchingRow(transaction, boundNodeIDVector, relIDVector);
+    if (rowIdx == INVALID_ROW_IDX || source == CSRNodeGroupScanSource::NONE) {
+        return false;
+    }
     KU_ASSERT(rowIdx != INVALID_ROW_IDX);
     const auto boundNodeOffset = boundNodeIDVector.getValue<nodeID_t>(boundNodePos).offset;
     const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(boundNodeOffset);
+    if (nodeGroupIdx >= getNumNodeGroups()) {
+        return false;
+    }
     auto& csrNodeGroup = getNodeGroup(nodeGroupIdx)->cast<CSRNodeGroup>();
     csrNodeGroup.update(transaction, source, rowIdx, columnID, dataVector);
     return true;
@@ -131,11 +137,14 @@ bool RelTableData::delete_(Transaction* transaction, ValueVector& boundNodeIDVec
         return false;
     }
     const auto [source, rowIdx] = findMatchingRow(transaction, boundNodeIDVector, relIDVector);
-    if (rowIdx == INVALID_ROW_IDX) {
+    if (rowIdx == INVALID_ROW_IDX || source == CSRNodeGroupScanSource::NONE) {
         return false;
     }
     const auto boundNodeOffset = boundNodeIDVector.getValue<nodeID_t>(boundNodePos).offset;
     const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(boundNodeOffset);
+    if (nodeGroupIdx >= getNumNodeGroups()) {
+        return false;
+    }
     auto& csrNodeGroup = getNodeGroup(nodeGroupIdx)->cast<CSRNodeGroup>();
     bool isDeleted = csrNodeGroup.delete_(transaction, source, rowIdx);
     if (isDeleted && transaction->shouldAppendToUndoBuffer()) {
@@ -160,6 +169,9 @@ std::pair<CSRNodeGroupScanSource, row_idx_t> RelTableData::findMatchingRow(Trans
     const auto boundNodeOffset = boundNodeIDVector.getValue<nodeID_t>(boundNodePos).offset;
     const auto relOffset = relIDVector.getValue<nodeID_t>(relIDPos).offset;
     const auto nodeGroupIdx = StorageUtils::getNodeGroupIdx(boundNodeOffset);
+    if (nodeGroupIdx >= getNumNodeGroups()) {
+        return {CSRNodeGroupScanSource::NONE, INVALID_ROW_IDX};
+    }
 
     DataChunk scanChunk(1);
     // RelID output vector.

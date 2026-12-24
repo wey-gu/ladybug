@@ -1,5 +1,8 @@
 #include "storage/table/column_chunk_metadata.h"
 
+#include <concepts>
+#include <cstring>
+
 #include "alp/decode.hpp"
 #include "alp/encode.hpp"
 #include "common/serializer/deserializer.h"
@@ -14,11 +17,84 @@
 namespace lbug::storage {
 using namespace common;
 
+namespace {
+// Returns true iff every value in the buffer is bitwise identical.
+// Required for floats (NaN is unordered; -0.0 compares equal to 0.0, gh-1043) and integers
+// (defends against wrong min/max folds such as MSVC's vectorized std::minmax_element, gh-1447).
+template<typename T>
+bool isBitwiseConstant(std::span<const uint8_t> buffer, uint64_t numValues) {
+    if (numValues <= 1) {
+        return true;
+    }
+    std::span<const T> values{reinterpret_cast<const T*>(buffer.data()), (size_t)numValues};
+    const T first = values[0];
+    for (uint64_t i = 1; i < numValues; ++i) {
+        if (std::memcmp(&values[i], &first, sizeof(T)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isFalseConstant(PhysicalTypeID physicalType, std::span<const uint8_t> buffer,
+    uint64_t numValues) {
+    switch (physicalType) {
+    case PhysicalTypeID::DOUBLE:
+        return !isBitwiseConstant<double>(buffer, numValues);
+    case PhysicalTypeID::FLOAT:
+        return !isBitwiseConstant<float>(buffer, numValues);
+    case PhysicalTypeID::INT8:
+        return !isBitwiseConstant<int8_t>(buffer, numValues);
+    case PhysicalTypeID::INT16:
+        return !isBitwiseConstant<int16_t>(buffer, numValues);
+    case PhysicalTypeID::INT32:
+        return !isBitwiseConstant<int32_t>(buffer, numValues);
+    case PhysicalTypeID::INT64:
+        return !isBitwiseConstant<int64_t>(buffer, numValues);
+    case PhysicalTypeID::INT128:
+        return !isBitwiseConstant<int128_t>(buffer, numValues);
+    case PhysicalTypeID::UINT8:
+        return !isBitwiseConstant<uint8_t>(buffer, numValues);
+    case PhysicalTypeID::UINT16:
+        return !isBitwiseConstant<uint16_t>(buffer, numValues);
+    case PhysicalTypeID::UINT32:
+        return !isBitwiseConstant<uint32_t>(buffer, numValues);
+    case PhysicalTypeID::UINT64:
+        return !isBitwiseConstant<uint64_t>(buffer, numValues);
+    case PhysicalTypeID::INTERNAL_ID:
+        return !isBitwiseConstant<offset_t>(buffer, numValues);
+    default:
+        return false;
+    }
+}
+} // namespace
+
 ColumnChunkMetadata GetCompressionMetadata::operator()(std::span<const uint8_t> buffer,
     uint64_t numValues, StorageValue min, StorageValue max) const {
     if (min == max) {
-        return ColumnChunkMetadata(INVALID_PAGE_IDX, 0, numValues,
-            CompressionMetadata(min, max, CompressionType::CONSTANT));
+        if (!isFalseConstant(dataType.getPhysicalType(), buffer, numValues)) {
+            return ColumnChunkMetadata(INVALID_PAGE_IDX, 0, numValues,
+                CompressionMetadata(min, max, CompressionType::CONSTANT));
+        }
+        // min == max but bytes differ (wrong min/max fold or differently-stuffed null slots):
+        // INTEGER_BITPACKING would derive bitWidth 0 (0 pages), so store verbatim instead.
+        switch (dataType.getPhysicalType()) {
+        case PhysicalTypeID::INT8:
+        case PhysicalTypeID::INT16:
+        case PhysicalTypeID::INT32:
+        case PhysicalTypeID::INT64:
+        case PhysicalTypeID::INT128:
+        case PhysicalTypeID::UINT8:
+        case PhysicalTypeID::UINT16:
+        case PhysicalTypeID::UINT32:
+        case PhysicalTypeID::UINT64:
+        case PhysicalTypeID::INTERNAL_ID: {
+            return uncompressedGetMetadata(dataType.getPhysicalType(), numValues, min, max);
+        }
+        default: {
+            break;
+        }
+        }
     }
     switch (dataType.getPhysicalType()) {
     case PhysicalTypeID::BOOL: {
@@ -205,7 +281,8 @@ ColumnChunkMetadata GetFloatCompressionMetadata<T>::operator()(std::span<const u
     const PhysicalTypeID physicalType =
         std::same_as<T, double> ? PhysicalTypeID::DOUBLE : PhysicalTypeID::FLOAT;
 
-    if (min == max) {
+    // min == max alone is not sufficient for floats (NaN folds and -0.0/0.0, gh-1043).
+    if (min == max && isBitwiseConstant<T>(buffer, numValues)) {
         return getConstantFloatMetadata(physicalType, numValues, min, max);
     }
 

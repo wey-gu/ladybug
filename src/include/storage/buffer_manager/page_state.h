@@ -41,7 +41,8 @@ public:
     }
     void spinLock(uint64_t oldStateAndVersion) {
         while (true) {
-            if (tryLock(oldStateAndVersion)) {
+            if (stateAndVersion.compare_exchange_strong(oldStateAndVersion,
+                    updateStateWithSameVersion(oldStateAndVersion, LOCKED))) {
                 return;
             }
         }
@@ -86,7 +87,7 @@ public:
     uint64_t getStateAndVersion() const { return stateAndVersion.load(); }
 
     void resetToEvicted() {
-        stateAndVersion.store(EVICTED << NUM_BITS_TO_SHIFT_FOR_STATE);
+        stateAndVersion.store(updateStateAndIncrementVersion(stateAndVersion.load(), EVICTED));
 #if BM_MALLOC
         page.reset();
 #endif

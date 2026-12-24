@@ -63,6 +63,16 @@ void EvictionQueue::clear(std::atomic<EvictionCandidate>& candidate) {
     KU_UNREACHABLE;
 }
 
+bool EvictionQueue::tryClear(std::atomic<EvictionCandidate>& candidate,
+    const EvictionCandidate& expected) {
+    auto current = expected;
+    if (candidate.compare_exchange_strong(current, EMPTY)) {
+        size--;
+        return true;
+    }
+    return false;
+}
+
 BufferManager::BufferManager(const std::string& databasePath, const std::string& spillToDiskPath,
     uint64_t bufferPoolSize, uint64_t maxDBSize, VirtualFileSystem* vfs, bool readOnly)
     : bufferPoolSize{bufferPoolSize}, evictionQueue{bufferPoolSize / LBUG_PAGE_SIZE},
@@ -283,6 +293,13 @@ uint64_t BufferManager::evictPages() {
             if (!evictionCandidate.isEvictable(pageStateAndVersion)) {
                 if (evictionCandidate.isSecondChanceEvictable(pageStateAndVersion)) {
                     pageState->tryMark(pageStateAndVersion);
+                } else if (evictionCandidate.isEvicted(pageStateAndVersion)) {
+                    // Remove evicted candidate from queue. Lock page before clearing to avoid
+                    // data races with other threads that might re-add or evict the same slot.
+                    if (pageState->tryLock(pageStateAndVersion)) {
+                        evictionQueue.tryClear(candidate, evictionCandidate);
+                        pageState->resetToEvicted();
+                    }
                 }
                 continue;
             }
@@ -427,6 +444,7 @@ uint64_t BufferManager::tryEvictPage(std::atomic<EvictionCandidate>& _candidate)
     }
     if (fileHandles[candidate.fileIdx]->isInMemoryMode()) {
         // Cannot flush pages under in memory mode.
+        pageState.unlockUnchanged();
         return 0;
     }
     // At this point, the page is LOCKED, and we have exclusive access to the eviction candidate.
@@ -436,8 +454,8 @@ uint64_t BufferManager::tryEvictPage(std::atomic<EvictionCandidate>& _candidate)
     fileHandle.flushPageIfDirtyWithoutLock(candidate.pageIdx);
     auto numBytesFreed = fileHandle.getPageSize();
     releaseFrameForPage(fileHandle, candidate.pageIdx);
-    pageState.resetToEvicted();
     evictionQueue.clear(_candidate);
+    pageState.resetToEvicted();
     return numBytesFreed;
 }
 
