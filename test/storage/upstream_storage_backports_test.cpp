@@ -713,6 +713,91 @@ TEST_F(UpstreamStorageBackportsTest, BufferManagerStaleEvictionQueueCleanupWithC
     }
 }
 
+// Review follow-up for BM_MALLOC optimisticRead reader lifetime:
+// 1. A throwing optimisticRead callback must unwind readerCount via RAII so a subsequent
+//    removePageFromFrameIfNecessary() never blocks waiting on a leaked reader count.
+// 2. Concurrent optimisticReadPage() (including occasional throws) racing with
+//    removePageFromFrameIfNecessary() must never dereference a freed buffer or deadlock.
+TEST_F(UpstreamStorageBackportsTest, OptimisticReadThrowingCallbackDoesNotBlockRemoval) {
+    auto* sm = database->getStorageManager();
+    auto* fh = sm->getDataFH();
+    auto* pm = fh->getPageManager();
+
+    const auto pageIdx = pm->allocatePage();
+    std::array<uint8_t, LBUG_PAGE_SIZE> buf{};
+    buf.fill(0x5C);
+    fh->writePageToFile(buf.data(), pageIdx);
+
+    // Load page into memory as UNLOCKED.
+    (void)fh->pinPage(pageIdx, PageReadPolicy::READ_PAGE);
+    fh->unpinPage(pageIdx);
+    ASSERT_EQ(fh->getPageState(pageIdx)->getState(), PageState::UNLOCKED);
+
+    EXPECT_THROW(
+        fh->optimisticReadPage(pageIdx,
+            [](uint8_t*) { throw RuntimeException("synthetic optimistic read failure"); }),
+        RuntimeException);
+#if BM_MALLOC
+    ASSERT_EQ(fh->getPageState(pageIdx)->getReaderCount(), 0u)
+        << "throwing optimisticRead callback leaked readerCount";
+#endif
+
+    // Removal must complete without hanging and leave the page EVICTED.
+    fh->removePageFromFrameIfNecessary(pageIdx);
+    EXPECT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+
+    // Concurrent optimisticReadPage (normal + throwing) racing with removePageFromFrameIfNecessary.
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::mutex failureMtx;
+    std::string failure;
+    auto recordFailure = [&](std::string msg) {
+        std::lock_guard<std::mutex> guard(failureMtx);
+        if (failure.empty()) {
+            failure = std::move(msg);
+        }
+        failed.store(true, std::memory_order_release);
+    };
+
+    std::thread remover([&] {
+        for (int i = 0; i < 400 && !failed.load(std::memory_order_acquire); ++i) {
+            fh->removePageFromFrameIfNecessary(pageIdx);
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
+    int iter = 0;
+    while (!stop.load(std::memory_order_acquire) && !failed.load(std::memory_order_acquire)) {
+        ++iter;
+        if ((iter % 17) == 0) {
+            try {
+                fh->optimisticReadPage(pageIdx,
+                    [](uint8_t*) { throw RuntimeException("periodic throw"); });
+                recordFailure("expected periodic throw from optimisticReadPage");
+            } catch (const RuntimeException&) {
+                // Expected.
+            }
+        } else {
+            uint8_t first = 0;
+            uint8_t last = 0;
+            fh->optimisticReadPage(pageIdx, [&](uint8_t* frame) {
+                first = frame[0];
+                last = frame[LBUG_PAGE_SIZE - 1];
+            });
+            if (first != 0x5C || last != 0x5C) {
+                recordFailure("optimisticReadPage observed corrupted sentinel bytes");
+            }
+        }
+    }
+
+    remover.join();
+#if BM_MALLOC
+    EXPECT_EQ(fh->getPageState(pageIdx)->getReaderCount(), 0u);
+#endif
+    EXPECT_FALSE(failed.load(std::memory_order_acquire)) << failure;
+}
+
 } // namespace
 } // namespace testing
 } // namespace lbug

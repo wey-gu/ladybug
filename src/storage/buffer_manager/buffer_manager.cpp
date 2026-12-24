@@ -195,14 +195,7 @@ void handleAccessViolation(unsigned int exceptionCode, PEXCEPTION_POINTERS excep
 // Returns true if the function completes successfully
 inline bool try_func(const std::function<void(uint8_t*)>& func, uint8_t* frame,
     const std::array<std::unique_ptr<VMRegion>, 2>& vmRegions [[maybe_unused]],
-    PageSizeClass pageSizeClass [[maybe_unused]], [[maybe_unused]] PageState* pageState) {
-#if BM_MALLOC
-    if (frame == nullptr) {
-        return false;
-    }
-    pageState->addReader();
-#endif
-
+    PageSizeClass pageSizeClass [[maybe_unused]]) {
 #if defined(_WIN32) && !BM_MALLOC
     try {
 #endif
@@ -219,9 +212,6 @@ inline bool try_func(const std::function<void(uint8_t*)>& func, uint8_t* frame,
         }
     }
 #endif
-#if BM_MALLOC
-    pageState->removeReader();
-#endif
     return true;
 }
 
@@ -236,10 +226,24 @@ void BufferManager::optimisticRead(FileHandle& fileHandle, page_idx_t pageIdx,
         auto currStateAndVersion = pageState->getStateAndVersion();
         switch (PageState::getState(currStateAndVersion)) {
         case PageState::UNLOCKED: {
-            if (!try_func(func, getFrame(fileHandle, pageIdx), vmRegions,
-                    fileHandle.getPageSizeClass(), pageState)) {
+#if BM_MALLOC
+            // Register reader with RAII before rechecking state/version and fetching the heap
+            // pointer: guarantees removeReader() on throw and closes the TOCTOU gap with
+            // concurrent eviction/removal.
+            PageState::ReaderGuard readerGuard(*pageState);
+            auto* frame = readerGuard.acquireFrame(currStateAndVersion);
+            if (frame == nullptr) {
                 continue;
             }
+            if (!try_func(func, frame, vmRegions, fileHandle.getPageSizeClass())) {
+                continue;
+            }
+#else
+            if (!try_func(func, getFrame(fileHandle, pageIdx), vmRegions,
+                    fileHandle.getPageSizeClass())) {
+                continue;
+            }
+#endif
             if (pageState->getStateAndVersion() == currStateAndVersion) {
                 return;
             }

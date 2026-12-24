@@ -101,6 +101,29 @@ public:
     }
 
 #if BM_MALLOC
+    class ReaderGuard {
+    public:
+        explicit ReaderGuard(PageState& pageState) : pageState{pageState} {
+            pageState.addReader();
+        }
+        ~ReaderGuard() { pageState.removeReader(); }
+        ReaderGuard(const ReaderGuard&) = delete;
+        ReaderGuard& operator=(const ReaderGuard&) = delete;
+
+        // Recheck state/version after reader registration before fetching the heap pointer so a
+        // concurrent evictor/remover cannot observe readerCount == 0 and free the buffer in the
+        // gap between the initial state read and registration.
+        uint8_t* acquireFrame(uint64_t expectedStateAndVersion) const {
+            if (pageState.getStateAndVersion() != expectedStateAndVersion) {
+                return nullptr;
+            }
+            return pageState.getPage();
+        }
+
+    private:
+        PageState& pageState;
+    };
+
     uint8_t* getPage() const { return page.get(); }
     uint8_t* allocatePage(uint64_t pageSize) {
         page = std::make_unique<uint8_t[]>(pageSize);

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -102,6 +103,129 @@ TEST(BmMallocPageStateTest, ResetToEvictedClearsPageBeforePublishingEvicted) {
         ASSERT_FALSE(sawCorruptedOrNull.load(std::memory_order_acquire))
             << "resetToEvicted() clobbered concurrently allocated BM_MALLOC page on round " << round;
     }
+}
+
+TEST(BmMallocPageStateTest, ReaderGuardUnwindsOnThrow) {
+    PageState state;
+    ASSERT_TRUE(state.tryLock(state.getStateAndVersion()));
+    ASSERT_NE(state.allocatePage(64), nullptr);
+    state.unlock();
+
+    const auto snap = state.getStateAndVersion();
+    EXPECT_THROW(
+        {
+            PageState::ReaderGuard guard(state);
+            ASSERT_EQ(state.getReaderCount(), 1u);
+            ASSERT_NE(guard.acquireFrame(snap), nullptr);
+            throw std::runtime_error("synthetic callback throw");
+        },
+        std::runtime_error);
+    EXPECT_EQ(state.getReaderCount(), 0u);
+    ASSERT_TRUE(state.tryLock(state.getStateAndVersion()));
+    state.resetToEvicted();
+}
+
+// Review follow-up for BM_MALLOC reader lifetime:
+// Coordinated pause between the initial UNLOCKED state read and reader registration.
+// While the reader is paused, a concurrent remover locks the page, observes readerCount == 0,
+// and frees the page via resetToEvicted(). Once the reader resumes and registers ReaderGuard,
+// acquireFrame() must observe the state/version change and return nullptr instead of returning a
+// stale/freed buffer.
+TEST(BmMallocPageStateTest, CoordinatedPauseBetweenStateReadAndReaderRegistration) {
+    PageState state;
+    ASSERT_TRUE(state.tryLock(state.getStateAndVersion()));
+    auto* buf = state.allocatePage(64);
+    ASSERT_NE(buf, nullptr);
+    std::memset(buf, 0xAB, 64);
+    state.unlock();
+
+    std::atomic<bool> pausedAfterStateRead{false};
+    std::atomic<bool> resumeReader{false};
+    uint8_t* acquiredAfterPause = buf;
+
+    std::thread reader([&] {
+        const auto currStateAndVersion = state.getStateAndVersion();
+        ASSERT_EQ(PageState::getState(currStateAndVersion), PageState::UNLOCKED);
+        pausedAfterStateRead.store(true, std::memory_order_release);
+        while (!resumeReader.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        PageState::ReaderGuard guard(state);
+        acquiredAfterPause = guard.acquireFrame(currStateAndVersion);
+    });
+
+    while (!pausedAfterStateRead.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    // Remover locks the page, sees zero readers, and frees the page while reader is paused.
+    const auto removerSnap = state.getStateAndVersion();
+    ASSERT_TRUE(state.tryLock(removerSnap));
+    ASSERT_EQ(state.getReaderCount(), 0u);
+    state.resetToEvicted();
+
+    resumeReader.store(true, std::memory_order_release);
+    reader.join();
+
+    EXPECT_EQ(acquiredAfterPause, nullptr);
+    EXPECT_EQ(state.getReaderCount(), 0u);
+    EXPECT_EQ(state.getState(), PageState::EVICTED);
+}
+
+// Companion interleaving: reader registers ReaderGuard and acquires the frame BEFORE the remover
+// takes LOCKED. The remover must observe readerCount > 0 and wait until the callback completes
+// and ~ReaderGuard() runs before resetting the buffer.
+TEST(BmMallocPageStateTest, RemoverWaitsForRegisteredReaderGuardBeforeFreeingPage) {
+    PageState state;
+    ASSERT_TRUE(state.tryLock(state.getStateAndVersion()));
+    auto* buf = state.allocatePage(64);
+    ASSERT_NE(buf, nullptr);
+    std::memset(buf, 0xCD, 64);
+    state.unlock();
+
+    std::atomic<bool> readerActive{false};
+    std::atomic<bool> readerDone{false};
+    std::atomic<bool> removerStarted{false};
+    std::atomic<bool> freedBeforeReaderDone{false};
+    std::atomic<bool> sawCorruptedBytes{false};
+
+    std::thread reader([&] {
+        const auto currStateAndVersion = state.getStateAndVersion();
+        PageState::ReaderGuard guard(state);
+        auto* frame = guard.acquireFrame(currStateAndVersion);
+        if (frame == nullptr) {
+            sawCorruptedBytes.store(true, std::memory_order_release);
+            return;
+        }
+        readerActive.store(true, std::memory_order_release);
+        while (!removerStarted.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (frame[0] != 0xCD || frame[63] != 0xCD) {
+            sawCorruptedBytes.store(true, std::memory_order_release);
+        }
+        readerDone.store(true, std::memory_order_release);
+    });
+
+    while (!readerActive.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    const auto removerSnap = state.getStateAndVersion();
+    ASSERT_TRUE(state.tryLock(removerSnap));
+    removerStarted.store(true, std::memory_order_release);
+    while (state.getReaderCount() > 0) {
+        std::this_thread::yield();
+    }
+    if (!readerDone.load(std::memory_order_acquire)) {
+        freedBeforeReaderDone.store(true, std::memory_order_release);
+    }
+    state.resetToEvicted();
+    reader.join();
+
+    EXPECT_FALSE(freedBeforeReaderDone.load(std::memory_order_acquire));
+    EXPECT_FALSE(sawCorruptedBytes.load(std::memory_order_acquire));
+    EXPECT_EQ(state.getReaderCount(), 0u);
+    EXPECT_EQ(state.getState(), PageState::EVICTED);
 }
 
 } // namespace
