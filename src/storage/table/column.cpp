@@ -468,6 +468,7 @@ std::vector<std::unique_ptr<ColumnChunkData>> Column::checkpointColumnChunkOutOf
     if (canSplitSegment && checkpointState.persistentData.shouldSplit()) {
         auto newSegments = checkpointState.persistentData.split();
         for (auto& segment : newSegments) {
+            segment->finalize();
             segment->flush(pageAllocator);
         }
         return newSegments;

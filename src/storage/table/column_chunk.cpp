@@ -14,6 +14,7 @@
 #include "storage/table/column_chunk_data.h"
 #include "storage/table/column_chunk_scanner.h"
 #include "storage/table/combined_chunk_scanner.h"
+#include "storage/table/version_info.h"
 #include "transaction/transaction.h"
 
 using namespace lbug::common;
@@ -285,7 +286,8 @@ void ColumnChunk::write(Column& column, ChunkState& state, offset_t dstOffset,
 }
 
 void ColumnChunk::checkpoint(Column& column,
-    std::vector<ChunkCheckpointState>&& chunkCheckpointStates, PageAllocator& pageAllocator) {
+    std::vector<ChunkCheckpointState>&& chunkCheckpointStates, PageAllocator& pageAllocator,
+    const VersionInfo* versionInfo) {
     offset_t segmentStart = 0;
     for (size_t i = 0; i < data.size(); i++) {
         std::vector<SegmentCheckpointState> segmentCheckpointStates;
@@ -311,10 +313,23 @@ void ColumnChunk::checkpoint(Column& column,
             }
         }
         auto segmentEnd = segmentStart + segment->getNumValues();
+        // If the segment has committed deletions on a string column, let StringColumn drop dead
+        // dictionary bytes (it skips rewriting in O(1) when deleted rows are already null).
+        const bool compactDeletedStrings =
+            versionInfo != nullptr &&
+            column.getDataType().getPhysicalType() == PhysicalTypeID::STRING &&
+            versionInfo->getNumDeletions(&DUMMY_CHECKPOINT_TRANSACTION, segmentStart,
+                segment->getNumValues()) > 0;
+        if (segmentCheckpointStates.empty() && !compactDeletedStrings) {
+            segmentStart = segmentEnd;
+            continue;
+        }
         // If the segment was split during checkpointing we need to insert the new segments into the
         // ColumnChunk
         auto newSegments = column.checkpointSegment(
-            ColumnCheckpointState(*segment, std::move(segmentCheckpointStates)), pageAllocator);
+            ColumnCheckpointState(*segment, std::move(segmentCheckpointStates), versionInfo,
+                segmentStart),
+            pageAllocator);
         if (!newSegments.empty()) {
             auto oldSize = data.size();
             data.resize(data.size() - 1 + newSegments.size());

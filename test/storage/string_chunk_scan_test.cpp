@@ -525,5 +525,103 @@ TEST_F(StringChunkScanTest, SplitOfChainInNewOverflowSlotsKeepsKeysReachable) {
         static_cast<int64_t>(numChained + numOthers));
 }
 
+TEST_F(StringChunkScanTest, DeletedLargeStringsReclaimDictionaryAcrossCheckpointsAndReopen) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE t(id INT64 PRIMARY KEY, body STRING);")->isSuccess());
+    // Keep a permanent sentinel row (id = -1) plus one live row so the NodeGroup is never fully
+    // deleted and NodeGroup::checkpoint() takes checkpointInMemAndOnDisk().
+    ASSERT_TRUE(conn->query("CREATE (:t {id: -1, body: 'sentinel'});")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:t {id: 0, body: 'initial-live'});")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+
+    constexpr int64_t kRounds = 40;
+    constexpr int64_t kBatchRows = 16;
+    constexpr size_t kPayloadBytes = 64 * 1024;
+    int64_t nextId = 1;
+    int64_t keepId = 0;
+
+    for (int64_t round = 0; round < kRounds; ++round) {
+        auto prepared =
+            conn->prepare("CREATE (:t {id: $id, body: $body});");
+        ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+        ASSERT_TRUE(conn->query("BEGIN TRANSACTION;")->isSuccess());
+        for (int64_t i = 0; i < kBatchRows; ++i) {
+            const int64_t id = nextId++;
+            std::string body(kPayloadBytes, static_cast<char>('a' + ((round + i) % 26)));
+            auto idPrefix = "r" + std::to_string(round) + "-i" + std::to_string(i) + ":";
+            body.replace(0, idPrefix.size(), idPrefix);
+            std::unordered_map<std::string, std::unique_ptr<Value>> params;
+            params.emplace("id", std::make_unique<Value>(id));
+            params.emplace("body", std::make_unique<Value>(std::move(body)));
+            auto res = conn->executeWithParams(prepared.get(), std::move(params));
+            ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        }
+        ASSERT_TRUE(conn->query("COMMIT;")->isSuccess());
+
+        keepId = nextId - 1;
+        // Delete every row except the sentinel (-1) and the newest row (keepId).
+        auto del = conn->query("MATCH (n:t) WHERE n.id >= 0 AND n.id < " +
+                               std::to_string(keepId) + " DELETE n;");
+        ASSERT_TRUE(del->isSuccess()) << del->getErrorMessage();
+        ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    }
+
+    // Also update a live row's large string to a short string and verify finalize() prunes it.
+    ASSERT_TRUE(conn->query("CREATE (:t {id: 999999, body: 'placeholder'});")->isSuccess());
+    {
+        auto prepared = conn->prepare("MATCH (n:t {id: 999999}) SET n.body = $body;");
+        ASSERT_TRUE(prepared->isSuccess());
+        std::unordered_map<std::string, std::unique_ptr<Value>> params;
+        params.emplace("body", std::make_unique<Value>(std::string(kPayloadBytes, 'z')));
+        auto res = conn->executeWithParams(prepared.get(), std::move(params));
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+    }
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    ASSERT_TRUE(conn->query("MATCH (n:t {id: 999999}) SET n.body = 'shrunk';")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+
+    // Add a NULL row alongside live rows and deleted rows in the same segment.
+    ASSERT_TRUE(conn->query("CREATE (:t {id: 1000000, body: NULL});")->isSuccess());
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+
+    // 40 MiB of deleted 64 KiB strings must not accumulate on disk.
+    const auto dbSizeAfter = std::filesystem::file_size(databasePath);
+    EXPECT_LT(dbSizeAfter, 8u * 1024u * 1024u)
+        << "expected dead string dictionary bytes to be reclaimed, got " << dbSizeAfter;
+
+    // A second no-op checkpoint keeps file size stable.
+    ASSERT_TRUE(conn->query("CHECKPOINT;")->isSuccess());
+    EXPECT_EQ(std::filesystem::file_size(databasePath), dbSizeAfter);
+
+    // Reopen and verify every live row is intact.
+    conn.reset();
+    database.reset();
+    database = std::make_unique<main::Database>(databasePath, testConfig);
+    conn = std::make_unique<main::Connection>(database.get());
+
+    auto countRes = conn->query("MATCH (n:t) RETURN count(n);");
+    ASSERT_TRUE(countRes->isSuccess());
+    EXPECT_EQ(countRes->getNext()->getValue(0)->getValue<int64_t>(), 4);
+
+    auto sentinelRes = conn->query("MATCH (n:t {id: -1}) RETURN n.body;");
+    ASSERT_TRUE(sentinelRes->isSuccess());
+    EXPECT_EQ(sentinelRes->getNext()->getValue(0)->getValue<std::string>(), "sentinel");
+
+    std::string expectedLatest(kPayloadBytes, static_cast<char>('a' + ((kRounds - 1 + kBatchRows - 1) % 26)));
+    auto latestPrefix = "r" + std::to_string(kRounds - 1) + "-i" + std::to_string(kBatchRows - 1) + ":";
+    expectedLatest.replace(0, latestPrefix.size(), latestPrefix);
+    auto latestRes = conn->query("MATCH (n:t {id: " + std::to_string(keepId) + "}) RETURN n.body;");
+    ASSERT_TRUE(latestRes->isSuccess());
+    EXPECT_EQ(latestRes->getNext()->getValue(0)->getValue<std::string>(), expectedLatest);
+
+    auto shrunkRes = conn->query("MATCH (n:t {id: 999999}) RETURN n.body;");
+    ASSERT_TRUE(shrunkRes->isSuccess());
+    EXPECT_EQ(shrunkRes->getNext()->getValue(0)->getValue<std::string>(), "shrunk");
+
+    auto nullRes = conn->query("MATCH (n:t {id: 1000000}) RETURN n.body IS NULL;");
+    ASSERT_TRUE(nullRes->isSuccess());
+    EXPECT_TRUE(nullRes->getNext()->getValue(0)->getValue<bool>());
+}
+
 } // namespace testing
 } // namespace lbug
