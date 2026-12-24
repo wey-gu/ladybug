@@ -208,28 +208,35 @@ fn build_bundled_cmake() -> Vec<PathBuf> {
     // under <source>/extension/<name>/build) into OUT_DIR with standard
     // lib*.a names so rustc-link-lib can find them.
     let ext_lib_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("builtin_extensions");
-    std::fs::create_dir_all(&ext_lib_dir).expect("create builtin_extensions dir");
-    for ext in ["fts", "algo", "json", "vector"] {
+    let archives = ["fts", "algo", "json", "vector"].map(|ext| {
         let src = lbug_root
             .join("extension")
             .join(ext)
             .join("build")
             .join(format!("lib{ext}_static.lbug_extension"));
-        let dst = ext_lib_dir.join(format!("liblbug_{ext}_static_extension.a"));
         // Only callers supplying a prebuilt tree own these archives.
         if watch_archives {
             println!("cargo:rerun-if-changed={}", src.display());
         }
-        if src.exists() {
-            std::fs::copy(&src, &dst)
-                .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), dst.display()));
-        } else {
-            panic!(
-                "builtin extension archive missing: {} (the fork links {ext} statically; \
-                 did the cmake build produce it?)",
-                src.display()
-            );
-        }
+        (ext, src)
+    });
+    // A prebuilt CMake tree can exist without the source-tree archives.
+    // Report the whole missing set before changing any staged files.
+    let missing: Vec<_> = archives
+        .iter()
+        .filter(|(_, src)| !src.is_file())
+        .map(|(_, src)| src.display().to_string())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "builtin extension archives missing from the source tree (build the static extensions):\n{}",
+        missing.join("\n")
+    );
+    std::fs::create_dir_all(&ext_lib_dir).expect("create builtin_extensions dir");
+    for (ext, src) in archives {
+        let dst = ext_lib_dir.join(format!("liblbug_{ext}_static_extension.a"));
+        std::fs::copy(&src, &dst)
+            .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), dst.display()));
     }
     println!("cargo:rustc-link-search=native={}", ext_lib_dir.display());
 
