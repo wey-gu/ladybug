@@ -498,20 +498,45 @@ void BufferManager::removePageFromFrameIfNecessary(FileHandle& fileHandle, page_
     removePageFromFrame(fileHandle, pageIdx, false /* do not flush */);
 }
 
-// NOTE: We assume the page is not pinned (locked) here.
+// NOTE: We assume the page is not pinned by the caller here; a concurrent evictor or pin holder
+// may briefly hold LOCKED, so wait on LOCKED, retry only from UNLOCKED/MARKED, and return without
+// releasing or decrementing usedMemory if the page is already EVICTED.
 void BufferManager::removePageFromFrame(FileHandle& fileHandle, page_idx_t pageIdx,
     bool shouldFlush) {
     auto pageState = fileHandle.getPageState(pageIdx);
-    if (PageState::getState(pageState->getStateAndVersion()) == PageState::EVICTED) {
-        return;
+    while (true) {
+        auto currStateAndVersion = pageState->getStateAndVersion();
+        switch (PageState::getState(currStateAndVersion)) {
+        case PageState::EVICTED: {
+            return;
+        }
+        case PageState::UNLOCKED:
+        case PageState::MARKED: {
+            if (pageState->tryLock(currStateAndVersion)) {
+#if BM_MALLOC
+                while (pageState->getReaderCount() > 0) {
+                    std::this_thread::yield();
+                }
+#endif
+                if (shouldFlush) {
+                    fileHandle.flushPageIfDirtyWithoutLock(pageIdx);
+                }
+                releaseFrameForPage(fileHandle, pageIdx);
+                freeUsedMemory(fileHandle.getPageSize());
+                pageState->resetToEvicted();
+                return;
+            }
+            break;
+        }
+        case PageState::LOCKED: {
+            std::this_thread::yield();
+            break;
+        }
+        default: {
+            KU_UNREACHABLE;
+        }
+        }
     }
-    pageState->spinLock(pageState->getStateAndVersion());
-    if (shouldFlush) {
-        fileHandle.flushPageIfDirtyWithoutLock(pageIdx);
-    }
-    releaseFrameForPage(fileHandle, pageIdx);
-    freeUsedMemory(fileHandle.getPageSize());
-    pageState->resetToEvicted();
 }
 
 uint64_t BufferManager::freeUsedMemory(uint64_t size) {

@@ -41,6 +41,10 @@ public:
     }
     void spinLock(uint64_t oldStateAndVersion) {
         while (true) {
+            if (getState(oldStateAndVersion) == LOCKED) {
+                oldStateAndVersion = stateAndVersion.load(std::memory_order_relaxed);
+                continue;
+            }
             if (stateAndVersion.compare_exchange_strong(oldStateAndVersion,
                     updateStateWithSameVersion(oldStateAndVersion, LOCKED))) {
                 return;
@@ -87,10 +91,13 @@ public:
     uint64_t getStateAndVersion() const { return stateAndVersion.load(); }
 
     void resetToEvicted() {
-        stateAndVersion.store(updateStateAndIncrementVersion(stateAndVersion.load(), EVICTED));
 #if BM_MALLOC
+        // Release the heap buffer while the page is still LOCKED so a concurrent pin() cannot
+        // observe EVICTED and allocate a replacement page before page.reset() runs.
         page.reset();
 #endif
+        stateAndVersion.store(updateStateAndIncrementVersion(stateAndVersion.load(), EVICTED),
+            std::memory_order_release);
     }
 
 #if BM_MALLOC

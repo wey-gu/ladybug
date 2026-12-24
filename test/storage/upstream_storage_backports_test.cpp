@@ -28,6 +28,8 @@
 #include "main/connection.h"
 #include "main/database.h"
 #include "processor/result/flat_tuple.h"
+#include "storage/buffer_manager/buffer_manager.h"
+#include "storage/buffer_manager/memory_manager.h"
 #include "storage/buffer_manager/page_state.h"
 #include "storage/compression/compression.h"
 #include "storage/compression/float_compression.h"
@@ -482,6 +484,233 @@ TEST_F(UpstreamStorageBackportsTest, NodeGroupDeleteConcurrentWithScan) {
     stop.store(true);
     reader.join();
     EXPECT_FALSE(failed.load()) << failure;
+}
+
+// Review follow-up for P1 #1:
+// PageState::spinLock must not treat a refreshed LOCKED state as acquirable (LOCKED -> LOCKED).
+TEST_F(UpstreamStorageBackportsTest, PageStateSpinLockWaitsWhileLocked) {
+    PageState state;
+    // Transition EVICTED -> LOCKED -> UNLOCKED.
+    ASSERT_TRUE(state.tryLock(state.getStateAndVersion()));
+    state.unlock();
+
+    const auto unlockedSnapshot = state.getStateAndVersion();
+    ASSERT_EQ(PageState::getState(unlockedSnapshot), PageState::UNLOCKED);
+    // Thread A acquires LOCKED using the snapshot.
+    ASSERT_TRUE(state.tryLock(unlockedSnapshot));
+
+    std::atomic<bool> contenderStarted{false};
+    std::atomic<bool> contenderAcquired{false};
+    std::thread contender([&] {
+        contenderStarted.store(true, std::memory_order_release);
+        state.spinLock(unlockedSnapshot);
+        contenderAcquired.store(true, std::memory_order_release);
+        state.unlock();
+    });
+
+    while (!contenderStarted.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool acquiredWhileLocked = contenderAcquired.load(std::memory_order_acquire);
+
+    // Release Thread A's lock so contender can finish cleanly even when asserting failure.
+    state.unlock();
+    contender.join();
+
+    EXPECT_FALSE(acquiredWhileLocked) << "spinLock returned while Thread A still held LOCKED";
+    EXPECT_TRUE(contenderAcquired.load(std::memory_order_acquire));
+}
+
+// Review follow-up for P1 #1:
+// BufferManager::removePageFromFrame must wait on LOCKED, retry only from UNLOCKED/MARKED, and
+// return without releasing or decrementing usedMemory if a concurrent evictor already published
+// EVICTED.
+TEST_F(UpstreamStorageBackportsTest, RemovePageFromFrameContentionWaitsOnLockedAndSkipsEvicted) {
+    auto* sm = database->getStorageManager();
+    auto* fh = sm->getDataFH();
+    auto* bm = database->getMemoryManager()->getBufferManager();
+    auto* pm = fh->getPageManager();
+
+    std::array<uint8_t, LBUG_PAGE_SIZE> zeros{};
+
+    // Outcome 1: page is LOCKED by a pin holder -> remover waits until unpin, then evicts once.
+    {
+        const auto pageIdx = pm->allocatePage();
+        fh->writePageToFile(zeros.data(), pageIdx);
+        (void)fh->pinPage(pageIdx, PageReadPolicy::READ_PAGE);
+        const auto usedWhilePinned = bm->getUsedMemory();
+
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        std::thread remover([&] {
+            started.store(true, std::memory_order_release);
+            fh->removePageFromFrameIfNecessary(pageIdx);
+            finished.store(true, std::memory_order_release);
+        });
+
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool finishedWhilePinned = finished.load(std::memory_order_acquire);
+
+        fh->unpinPage(pageIdx);
+        remover.join();
+
+        EXPECT_FALSE(finishedWhilePinned)
+            << "removePageFromFrame returned while page was still pinned (LOCKED)";
+        EXPECT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+        EXPECT_EQ(bm->getUsedMemory(), usedWhilePinned - LBUG_PAGE_SIZE);
+    }
+
+    // Outcome 2: page is LOCKED by a concurrent evictor that transitions it to EVICTED ->
+    // remover must wait on LOCKED and then return without decrementing usedMemory again.
+    {
+        const auto pageIdx = pm->allocatePage();
+        fh->writePageToFile(zeros.data(), pageIdx);
+        (void)fh->pinPage(pageIdx, PageReadPolicy::READ_PAGE);
+        const auto usedWhileLocked = bm->getUsedMemory();
+
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        std::thread remover([&] {
+            started.store(true, std::memory_order_release);
+            fh->removePageFromFrameIfNecessary(pageIdx);
+            finished.store(true, std::memory_order_release);
+        });
+
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool finishedWhileLocked = finished.load(std::memory_order_acquire);
+
+        // Simulate concurrent evictor publishing EVICTED without changing usedMemory here so any
+        // erroneous freeUsedMemory() call by the remover is immediately observable.
+        fh->getPageState(pageIdx)->resetToEvicted();
+        remover.join();
+
+        EXPECT_FALSE(finishedWhileLocked)
+            << "removePageFromFrame did not wait for concurrent evictor holding LOCKED";
+        EXPECT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+        EXPECT_EQ(bm->getUsedMemory(), usedWhileLocked)
+            << "removePageFromFrame double-charged usedMemory on an already-EVICTED page";
+    }
+}
+
+// Review follow-up for P1 #2:
+// Exercise stale EVICTED eviction-queue cleanup concurrently with re-pinning the same pages
+// (covers both default mmap mode and BM_MALLOC mode).
+TEST_F(UpstreamStorageBackportsTest, BufferManagerStaleEvictionQueueCleanupWithConcurrentRepin) {
+    // Use a 64-page buffer pool (evictionQueue capacity = 128) so pinning 80 pressure pages
+    // deterministically drives evictPages() through stale EVICTED queue entries concurrently with
+    // re-pinning those same target pages.
+    conn.reset();
+    database.reset();
+    main::SystemConfig smallPoolConfig{256 * 1024 /*bufferPoolSize = 64 pages*/,
+        2 /*maxNumThreads*/};
+    smallPoolConfig.autoCheckpoint = false;
+    smallPoolConfig.forceCheckpointOnClose = false;
+    database = std::make_unique<main::Database>(databasePath, smallPoolConfig);
+    conn = std::make_unique<main::Connection>(database.get());
+
+    auto* sm = database->getStorageManager();
+    auto* fh = sm->getDataFH();
+    auto* pm = fh->getPageManager();
+
+    constexpr size_t kTargetPages = 8;
+    constexpr size_t kPressurePages = 80;
+    std::vector<page_idx_t> targetPages;
+    std::vector<page_idx_t> pressurePages;
+    targetPages.reserve(kTargetPages);
+    pressurePages.reserve(kPressurePages);
+
+    std::array<uint8_t, LBUG_PAGE_SIZE> buf{};
+    for (size_t i = 0; i < kTargetPages; ++i) {
+        const auto p = pm->allocatePage();
+        buf.fill(static_cast<uint8_t>(0xA0 + i));
+        fh->writePageToFile(buf.data(), p);
+        targetPages.push_back(p);
+    }
+    for (size_t i = 0; i < kPressurePages; ++i) {
+        const auto p = pm->allocatePage();
+        buf.fill(static_cast<uint8_t>(0x10 + (i % 16)));
+        fh->writePageToFile(buf.data(), p);
+        pressurePages.push_back(p);
+    }
+
+    for (int epoch = 0; epoch < 12; ++epoch) {
+        // Seed stale EVICTED entries in evictionQueue: pin+unpin inserts queue slots, then
+        // removePageFromFrameIfNecessary transitions pages to EVICTED leaving those slots stale.
+        for (auto p : targetPages) {
+            (void)fh->pinPage(p, PageReadPolicy::READ_PAGE);
+            fh->unpinPage(p);
+            fh->removePageFromFrameIfNecessary(p);
+        }
+
+        std::atomic<bool> stop{false};
+        std::atomic<bool> failed{false};
+        std::mutex failureMtx;
+        std::string failure;
+        auto recordFailure = [&](std::string msg) {
+            std::lock_guard<std::mutex> guard(failureMtx);
+            if (failure.empty()) {
+                failure = std::move(msg);
+            }
+            failed.store(true, std::memory_order_release);
+        };
+
+        // Thread A pins all 80 pressure pages (> 64-page pool), forcing evictPages() to sweep the
+        // stale EVICTED entries via evictionCandidate.isEvicted() -> tryLock -> tryClear ->
+        // resetToEvicted().
+        std::thread evictor([&] {
+            try {
+                for (int pass = 0; pass < 2 && !failed.load(std::memory_order_acquire); ++pass) {
+                    for (auto p : pressurePages) {
+                        auto* frame = fh->pinPage(p, PageReadPolicy::READ_PAGE);
+                        if (frame == nullptr) {
+                            recordFailure("pressure pin returned null frame");
+                            return;
+                        }
+                        fh->unpinPage(p);
+                    }
+                }
+            } catch (const std::exception& e) {
+                recordFailure(std::string("pressure pin threw: ") + e.what());
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+        // Thread B concurrently re-pins the stale-queued target pages and verifies non-null frames
+        // and intact sentinel bytes.
+        try {
+            while (!stop.load(std::memory_order_acquire) &&
+                   !failed.load(std::memory_order_acquire)) {
+                for (size_t i = 0; i < kTargetPages; ++i) {
+                    const auto p = targetPages[i];
+                    const auto expectedByte = static_cast<uint8_t>(0xA0 + i);
+                    auto* frame = fh->pinPage(p, PageReadPolicy::READ_PAGE);
+                    if (frame == nullptr) {
+                        recordFailure("target pin returned null frame");
+                        break;
+                    }
+                    if (frame[0] != expectedByte || frame[LBUG_PAGE_SIZE - 1] != expectedByte) {
+                        fh->unpinPage(p);
+                        recordFailure("re-pinned frame had unexpected sentinel byte");
+                        break;
+                    }
+                    fh->unpinPage(p);
+                }
+            }
+        } catch (const std::exception& e) {
+            recordFailure(std::string("target thread threw: ") + e.what());
+        }
+
+        evictor.join();
+        ASSERT_FALSE(failed.load(std::memory_order_acquire))
+            << "epoch " << epoch << ": " << failure;
+    }
 }
 
 } // namespace
