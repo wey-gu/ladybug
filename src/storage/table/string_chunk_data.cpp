@@ -186,6 +186,9 @@ void StringChunkData::write(ColumnChunkData* chunk, ColumnChunkData* dstOffsets,
 void StringChunkData::write(const ColumnChunkData* srcChunk, offset_t srcOffsetInChunk,
     offset_t dstOffsetInChunk, offset_t numValuesToCopy) {
     KU_ASSERT(srcChunk->getDataType().getPhysicalType() == PhysicalTypeID::STRING);
+    if (!needFinalize && dstOffsetInChunk < numValues) [[unlikely]] {
+        needFinalize = true;
+    }
     if ((dstOffsetInChunk + numValuesToCopy) >= numValues) {
         updateNumValues(dstOffsetInChunk + numValuesToCopy);
     }
@@ -247,6 +250,7 @@ void StringChunkData::finalize() {
         indexColumnChunk->setValue<DictionaryChunk::string_index_t>(index, i);
     }
     dictionaryChunk = std::move(newDictionaryChunk);
+    needFinalize = false;
 }
 
 void StringChunkData::flush(PageAllocator& pageAllocator) {

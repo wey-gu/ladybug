@@ -436,7 +436,8 @@ void NodeGroup::checkpoint(MemoryManager& memoryManager, NodeGroupCheckpointStat
                 StorageConfig::CHUNKED_NODE_GROUP_CAPACITY, numRows, state.pageAllocator);
     } else {
         if (hasPersistentData) {
-            checkpointedChunkedGroup = checkpointInMemAndOnDisk(memoryManager, lock, state);
+            checkpointedChunkedGroup = checkpointInMemAndOnDisk(memoryManager, lock, state,
+                checkpointedVersionInfo.get());
         } else {
             checkpointedChunkedGroup = checkpointInMemOnly(memoryManager, lock, state);
         }
@@ -481,7 +482,7 @@ void NodeGroup::scanCommittedUpdatesForColumn(
 }
 
 std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemAndOnDisk(MemoryManager& memoryManager,
-    const UniqLock& lock, NodeGroupCheckpointState& state) const {
+    const UniqLock& lock, NodeGroupCheckpointState& state, const VersionInfo* versionInfo) const {
     const auto firstGroup = chunkedGroups.getFirstGroup(lock);
     const auto numPersistentRows = firstGroup->getNumRows();
     std::vector<const Column*> columnPtrs;
@@ -492,13 +493,19 @@ std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemAndOnDisk(MemoryMana
     const auto insertChunkedGroup = scanAllInsertedAndVersions<ResidencyState::IN_MEMORY>(
         memoryManager, lock, state.columnIDs, columnPtrs);
     const auto numInsertedRows = insertChunkedGroup->getNumRows();
+    const bool hasPersistentDeletions =
+        versionInfo != nullptr &&
+        versionInfo->getNumDeletions(&DUMMY_CHECKPOINT_TRANSACTION, 0, numPersistentRows) > 0;
     for (auto i = 0u; i < state.columnIDs.size(); i++) {
         const auto columnID = state.columnIDs[i];
         // if has persistent data, scan updates from persistent chunked group;
         KU_ASSERT(firstGroup && firstGroup->getResidencyState() == ResidencyState::ON_DISK);
         const auto columnHasUpdates = firstGroup->hasAnyUpdates(&DUMMY_CHECKPOINT_TRANSACTION,
             columnID, 0, firstGroup->getNumRows());
-        if (numInsertedRows == 0 && !columnHasUpdates) {
+        const bool compactDeletedStrings =
+            hasPersistentDeletions &&
+            state.columns[i]->getDataType().getPhysicalType() == PhysicalTypeID::STRING;
+        if (numInsertedRows == 0 && !columnHasUpdates && !compactDeletedStrings) {
             continue;
         }
         std::vector<ChunkCheckpointState> chunkCheckpointStates;
@@ -511,7 +518,7 @@ std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemAndOnDisk(MemoryMana
                 numPersistentRows, numInsertedRows);
         }
         firstGroup->getColumnChunk(columnID).checkpoint(*state.columns[i],
-            std::move(chunkCheckpointStates), state.pageAllocator);
+            std::move(chunkCheckpointStates), state.pageAllocator, versionInfo);
     }
     auto checkpointedChunkedGroup =
         std::make_unique<ChunkedNodeGroup>(*chunkedGroups.getGroup(lock, 0), state.columnIDs);

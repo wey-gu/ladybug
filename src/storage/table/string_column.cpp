@@ -16,9 +16,12 @@
 #include "storage/table/column_chunk.h"
 #include "storage/table/null_column.h"
 #include "storage/table/string_chunk_data.h"
+#include "storage/table/version_info.h"
+#include "transaction/transaction.h"
 
 using namespace lbug::catalog;
 using namespace lbug::common;
+using namespace lbug::transaction;
 
 namespace lbug {
 namespace storage {
@@ -113,10 +116,115 @@ std::vector<std::unique_ptr<ColumnChunkData>> StringColumn::checkpointSegment(
     ColumnCheckpointState&& checkpointState, PageAllocator& pageAllocator,
     bool canSplitSegment) const {
     auto& persistentData = checkpointState.persistentData;
-    auto result =
-        Column::checkpointSegment(std::move(checkpointState), pageAllocator, canSplitSegment);
+    const auto oldNumValues = persistentData.getNumValues();
+    const bool hasCommittedDeletions =
+        checkpointState.versionInfo != nullptr && oldNumValues > 0 &&
+        checkpointState.versionInfo->getNumDeletions(&DUMMY_CHECKPOINT_TRANSACTION,
+            checkpointState.segmentStartRow, oldNumValues) > 0;
+    if (!hasCommittedDeletions) {
+        auto result =
+            Column::checkpointSegment(std::move(checkpointState), pageAllocator, canSplitSegment);
+        persistentData.syncNumValues();
+        return result;
+    }
+
+    // Reclaim dictionary bytes belonging to rows whose deletion is committed and invisible to all
+    // transactions (TransactionManager::checkpointNoLock waits for active transactions to leave).
+    SegmentState chunkState;
+    persistentData.initializeScanState(chunkState, this);
+    NullChunkData oldNullData(persistentData.getMemoryManager(), oldNumValues,
+        persistentData.isCompressionEnabled(), ResidencyState::IN_MEMORY);
+    nullColumn->scanSegment(*chunkState.nullState, &oldNullData, 0, oldNumValues);
+
+    if (checkpointState.segmentCheckpointStates.empty()) {
+        bool hasReclaimableRow = false;
+        for (row_idx_t r = 0; r < oldNumValues; r++) {
+            if (!oldNullData.isNull(r) &&
+                checkpointState.versionInfo->isDeleted(&DUMMY_CHECKPOINT_TRANSACTION,
+                    checkpointState.segmentStartRow + r)) {
+                hasReclaimableRow = true;
+                break;
+            }
+        }
+        if (!hasReclaimableRow) {
+            return {};
+        }
+    }
+
+    std::vector<row_idx_t> liveOldRows;
+    for (row_idx_t r = 0; r < oldNumValues; r++) {
+        if (!oldNullData.isNull(r) &&
+            !checkpointState.versionInfo->isDeleted(&DUMMY_CHECKPOINT_TRANSACTION,
+                checkpointState.segmentStartRow + r)) {
+            liveOldRows.push_back(r);
+        }
+    }
+
+    const auto numRows = std::max(checkpointState.endRowIdxToWrite, oldNumValues);
+    persistentData.setToInMemory();
+    persistentData.resize(numRows);
+    persistentData.resetToAllNull();
+    persistentData.setNumValues(oldNumValues);
+    auto& persistentStringChunk = persistentData.cast<StringChunkData>();
+
+    if (!liveOldRows.empty()) {
+        std::vector<string_index_t> oldIndices(oldNumValues);
+        indexColumn->scanSegment(getChildState(chunkState, ChildStateIndex::INDEX), 0, oldNumValues,
+            reinterpret_cast<uint8_t*>(oldIndices.data()));
+        std::unordered_map<string_index_t, string_index_t> oldToNewIndex;
+        std::vector<string_index_t> indexesToScan;
+        for (const auto r : liveOldRows) {
+            const auto oldIdx = oldIndices[r];
+            if (oldToNewIndex.find(oldIdx) == oldToNewIndex.end()) {
+                oldToNewIndex.emplace(oldIdx, 0);
+                indexesToScan.push_back(oldIdx);
+            }
+        }
+        auto materialized = dictionary.materializeToStringChunkDictionary(
+            getChildState(chunkState, ChildStateIndex::OFFSET),
+            getChildState(chunkState, ChildStateIndex::DATA), indexesToScan, persistentStringChunk,
+            getChildState(chunkState, ChildStateIndex::INDEX).metadata);
+        for (const auto& [oldIdx, newIdx] : materialized) {
+            oldToNewIndex[oldIdx] = newIdx;
+        }
+        for (const auto r : liveOldRows) {
+            persistentData.getNullData()->setNull(r, false);
+            persistentStringChunk.getIndexColumnChunk()->setValue<string_index_t>(
+                oldToNewIndex[oldIndices[r]], r);
+        }
+    }
+
+    chunkState.reclaimAllocatedPages(pageAllocator);
+
+    for (auto& segState : checkpointState.segmentCheckpointStates) {
+        for (row_idx_t j = 0; j < segState.numRows; j++) {
+            const auto dstRow = segState.offsetInSegment + j;
+            const auto srcRow = segState.startRowInData + j;
+            if (checkpointState.versionInfo->isDeleted(&DUMMY_CHECKPOINT_TRANSACTION,
+                    checkpointState.segmentStartRow + dstRow)) {
+                if (dstRow >= persistentData.getNumValues()) {
+                    persistentData.setNumValues(dstRow + 1);
+                }
+                persistentData.getNullData()->setNull(dstRow, true);
+                persistentStringChunk.getIndexColumnChunk()->setValue<string_index_t>(0, dstRow);
+                continue;
+            }
+            persistentData.write(&segState.chunkData, srcRow, dstRow, 1);
+        }
+    }
+
+    persistentData.finalize();
+    if (canSplitSegment && persistentData.shouldSplit()) {
+        auto newSegments = persistentData.split();
+        for (auto& segment : newSegments) {
+            segment->finalize();
+            segment->flush(pageAllocator);
+        }
+        return newSegments;
+    }
+    persistentData.flush(pageAllocator);
     persistentData.syncNumValues();
-    return result;
+    return {};
 }
 
 void StringColumn::scanSegment(const SegmentState& state, offset_t startOffsetInChunk,

@@ -15,6 +15,7 @@ namespace storage {
 class PageAllocator;
 class MemoryManager;
 class Column;
+class VersionInfo;
 struct ColumnChunkScanner;
 
 struct ChunkCheckpointState {
@@ -91,11 +92,15 @@ struct ColumnCheckpointState {
     ColumnChunkData& persistentData;
     std::vector<SegmentCheckpointState> segmentCheckpointStates;
     common::row_idx_t endRowIdxToWrite;
+    const VersionInfo* versionInfo = nullptr;
+    common::offset_t segmentStartRow = 0;
 
     ColumnCheckpointState(ColumnChunkData& persistentData,
-        std::vector<SegmentCheckpointState> segmentCheckpointStates)
+        std::vector<SegmentCheckpointState> segmentCheckpointStates,
+        const VersionInfo* versionInfo = nullptr, common::offset_t segmentStartRow = 0)
         : persistentData{persistentData},
-          segmentCheckpointStates{std::move(segmentCheckpointStates)}, endRowIdxToWrite{0} {
+          segmentCheckpointStates{std::move(segmentCheckpointStates)}, endRowIdxToWrite{0},
+          versionInfo{versionInfo}, segmentStartRow{segmentStartRow} {
         for (const auto& chunkCheckpointState : this->segmentCheckpointStates) {
             const auto endRowIdx =
                 chunkCheckpointState.offsetInSegment + chunkCheckpointState.numRows;
@@ -296,7 +301,7 @@ public:
     }
 
     void checkpoint(Column& column, std::vector<ChunkCheckpointState>&& chunkCheckpointStates,
-        PageAllocator& pageAllocator);
+        PageAllocator& pageAllocator, const VersionInfo* versionInfo = nullptr);
 
     void write(Column& column, ChunkState& state, common::offset_t dstOffset,
         const ColumnChunkData& dataToWrite, common::offset_t srcOffset, common::length_t numValues);

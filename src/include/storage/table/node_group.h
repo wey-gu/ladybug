@@ -227,7 +227,8 @@ private:
     std::unique_ptr<ChunkedNodeGroup> checkpointInMemOnly(MemoryManager& memoryManager,
         const common::UniqLock& lock, const NodeGroupCheckpointState& state) const;
     std::unique_ptr<ChunkedNodeGroup> checkpointInMemAndOnDisk(MemoryManager& memoryManager,
-        const common::UniqLock& lock, NodeGroupCheckpointState& state) const;
+        const common::UniqLock& lock, NodeGroupCheckpointState& state,
+        const VersionInfo* versionInfo) const;
     std::unique_ptr<VersionInfo> checkpointVersionInfo(const common::UniqLock& lock,
         const transaction::Transaction* transaction) const;
 
