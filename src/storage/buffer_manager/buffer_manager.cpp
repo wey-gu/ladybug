@@ -130,14 +130,12 @@ uint8_t* BufferManager::pin(FileHandle& fileHandle, page_idx_t pageIdx,
             if (pageState->tryLock(currStateAndVersion)) {
                 try {
                     if (!claimAFrame(fileHandle, pageIdx, pageReadPolicy)) {
-                        pageState->resetToEvicted();
                         throw BufferManagerException("Unable to allocate memory! The buffer pool "
                                                      "is full and no memory could be freed!");
                     }
                     if (!evictionQueue.insert(fileHandle.getFileIndex(), pageIdx)) {
-                        releaseFrameForPage(fileHandle, pageIdx);
                         freeUsedMemory(fileHandle.getPageSize());
-                        pageState->resetToEvicted();
+                        releaseFrameForPage(fileHandle, pageIdx);
                         throw BufferManagerException(
                             "Eviction queue is full! This should be impossible.");
                     }
@@ -148,10 +146,9 @@ uint8_t* BufferManager::pin(FileHandle& fileHandle, page_idx_t pageIdx,
                     return getFrame(fileHandle, pageIdx);
 #endif
                 } catch (...) {
-                    // A failed page load or eviction must not strand the page in LOCKED state.
-                    if (PageState::getState(pageState->getStateAndVersion()) == PageState::LOCKED) {
-                        pageState->resetToEvicted();
-                    }
+                    // This thread exclusively holds LOCKED on every throwing exit from try; reset
+                    // once here so EVICTED is never published before unwinding completes.
+                    pageState->resetToEvicted();
                     throw;
                 }
             }
@@ -386,12 +383,12 @@ bool BufferManager::claimAFrame(FileHandle& fileHandle, page_idx_t pageIdx,
         frameCommitted = true;
         cachePageIntoFrame(fileHandle, pageIdx, pageReadPolicy);
     } catch (...) {
-        // Undo the frame and memory reservation if reading or committing fails so the caller can
-        // reset the page to EVICTED without leaking memory or stranding the frame.
+        // Undo the memory reservation before releasing the frame so a throwing releaseFrame()
+        // cannot leak usedMemory before pin() resets the page to EVICTED.
+        freeUsedMemory(pageSizeToClaim);
         if (frameCommitted) {
             releaseFrameForPage(fileHandle, pageIdx);
         }
-        freeUsedMemory(pageSizeToClaim);
         throw;
     }
     return true;

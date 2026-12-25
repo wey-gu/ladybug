@@ -24,6 +24,7 @@
 #endif
 
 #include "common/constants.h"
+#include "common/exception/buffer_manager.h"
 #include "common/exception/io.h"
 #include "common/exception/storage.h"
 #include "common/file_system/local_file_system.h"
@@ -1200,6 +1201,34 @@ TEST_F(UpstreamStorageBackportsTest, BufferManagerReadIOErrorUnwindsLockAndAccou
 
     fh->removePageFromFrameIfNecessary(pageIdx);
     EXPECT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
+
+    // Also verify the pool-full / OOM path (claimAFrame() returning false) resets the target page
+    // to EVICTED exactly once inside pin()'s catch block without disturbing a concurrently held
+    // pinned page or leaking usedMemory.
+    const auto page1 = fh->addNewPage();
+    std::array<uint8_t, LBUG_PAGE_SIZE> onDisk1{};
+    onDisk1.fill(0x6B);
+    fh->writePageToFile(onDisk1.data(), page1);
+
+    ASSERT_NE(fh->pinPage(pageIdx, PageReadPolicy::READ_PAGE), nullptr);
+    ASSERT_EQ(bm.getUsedMemory(), baseUsedMemory + LBUG_PAGE_SIZE);
+    const auto versionBeforeOom =
+        PageState::getVersion(fh->getPageState(page1)->getStateAndVersion());
+    EXPECT_THROW(fh->pinPage(page1, PageReadPolicy::READ_PAGE), BufferManagerException);
+    ASSERT_EQ(fh->getPageState(page1)->getState(), PageState::EVICTED);
+    EXPECT_EQ(PageState::getVersion(fh->getPageState(page1)->getStateAndVersion()),
+        versionBeforeOom + 1);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory + LBUG_PAGE_SIZE);
+    fh->unpinPage(pageIdx);
+
+    // Once pageIdx is unpinned, pinning page1 succeeds and reads its on-disk data.
+    auto* frame1 = fh->pinPage(page1, PageReadPolicy::READ_PAGE);
+    ASSERT_NE(frame1, nullptr);
+    EXPECT_EQ(std::memcmp(frame1, onDisk1.data(), onDisk1.size()), 0);
+    fh->unpinPage(page1);
+    fh->removePageFromFrameIfNecessary(pageIdx);
+    fh->removePageFromFrameIfNecessary(page1);
     EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
 }
 
