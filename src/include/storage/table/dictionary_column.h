@@ -29,8 +29,18 @@ public:
     Column* getDataColumn() const { return dataColumn.get(); }
     Column* getOffsetColumn() const { return offsetColumn.get(); }
 
+    // Test hook to observe offset-buffer allocation requests (and reject oversized requests before
+    // memory is touched) without adding allocation overhead on the normal path.
+    using OffsetBufferAllocationObserver = void (*)(uint64_t requestedElements);
+    static void setOffsetBufferAllocationObserverForTest(
+        OffsetBufferAllocationObserver observer);
+
 private:
     friend class StringColumn;
+
+    static std::vector<DictionaryChunk::string_offset_t> allocateOffsetsBuffer(
+        DictionaryChunk::string_index_t firstOffsetToScan,
+        DictionaryChunk::string_index_t lastOffsetToScan, uint64_t numDictionaryOffsets);
 
     // Each pair maps a source dictionary index to an output position in the result vector.
     void scan(const SegmentState& offsetState, const SegmentState& dataState,

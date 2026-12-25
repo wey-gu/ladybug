@@ -1,6 +1,7 @@
 #include "storage/table/dictionary_column.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 
@@ -24,6 +25,33 @@ namespace storage {
 
 using string_index_t = DictionaryChunk::string_index_t;
 using string_offset_t = DictionaryChunk::string_offset_t;
+
+namespace {
+std::atomic<DictionaryColumn::OffsetBufferAllocationObserver> offsetBufferAllocationObserver{
+    nullptr};
+} // namespace
+
+void DictionaryColumn::setOffsetBufferAllocationObserverForTest(
+    OffsetBufferAllocationObserver observer) {
+    offsetBufferAllocationObserver.store(observer, std::memory_order_release);
+}
+
+std::vector<string_offset_t> DictionaryColumn::allocateOffsetsBuffer(
+    string_index_t firstOffsetToScan, string_index_t lastOffsetToScan,
+    uint64_t numDictionaryOffsets) {
+    // Validate the dictionary index range before allocating `offsets` so a corrupt index cannot
+    // wrap 32-bit span arithmetic to 0 (bypassing scanOffsets) or trigger an unbounded allocation.
+    if (lastOffsetToScan >= numDictionaryOffsets) [[unlikely]] {
+        throw StorageException("String dictionary index is outside the offset table.");
+    }
+    const uint64_t numOffsetsToScan =
+        static_cast<uint64_t>(lastOffsetToScan) - firstOffsetToScan + 1;
+    const uint64_t bufferSize = numOffsetsToScan + 1;
+    if (auto* observer = offsetBufferAllocationObserver.load(std::memory_order_acquire)) {
+        observer(bufferSize);
+    }
+    return std::vector<string_offset_t>(bufferSize);
+}
 
 DictionaryColumn::DictionaryColumn(const std::string& name, FileHandle* dataFH, MemoryManager* mm,
     ShadowFile* shadowFile, bool enableCompression) {
@@ -79,6 +107,9 @@ void DictionaryColumn::scan(const SegmentState& state, DictionaryChunk& dictChun
 void DictionaryColumn::scan(const SegmentState& offsetState, const SegmentState& dataState,
     std::vector<std::pair<string_index_t, uint64_t>>& offsetsToScan, ValueVector* result,
     const ColumnChunkMetadata& indexMeta) const {
+    if (offsetsToScan.empty()) {
+        return;
+    }
     string_index_t firstOffsetToScan = 0, lastOffsetToScan = 0;
     auto comp = [](auto pair1, auto pair2) { return pair1.first < pair2.first; };
     auto duplicationFactor = (double)offsetState.metadata.numValues / indexMeta.numValues;
@@ -101,15 +132,17 @@ void DictionaryColumn::scan(const SegmentState& offsetState, const SegmentState&
 
     // Note that the list will contain duplicates when indices are duplicated.
     // Each distinct value is scanned once, and re-used when writing to each output value
-    auto numOffsetsToScan = lastOffsetToScan - firstOffsetToScan + 1;
     // One extra offset to scan for the end offset of the last string
-    std::vector<string_offset_t> offsets(numOffsetsToScan + 1);
+    auto offsets =
+        allocateOffsetsBuffer(firstOffsetToScan, lastOffsetToScan, offsetState.metadata.numValues);
+    const uint64_t numOffsetsToScan = offsets.size() - 1;
     scanOffsets(offsetState, offsets.data(), firstOffsetToScan, numOffsetsToScan,
         dataState.metadata.numValues);
 
     for (auto pos = 0u; pos < offsetsToScan.size(); pos++) {
-        auto startOffset = offsets[offsetsToScan[pos].first - firstOffsetToScan];
-        auto endOffset = offsets[offsetsToScan[pos].first - firstOffsetToScan + 1];
+        const uint64_t relIdx = static_cast<uint64_t>(offsetsToScan[pos].first) - firstOffsetToScan;
+        auto startOffset = offsets[relIdx];
+        auto endOffset = offsets[relIdx + 1];
         if (startOffset > dataState.metadata.numValues || endOffset < startOffset ||
             endOffset > dataState.metadata.numValues) [[unlikely]] {
             throw StorageException(
@@ -150,16 +183,18 @@ DictionaryColumn::materializeToStringChunkDictionary(const SegmentState& offsetS
         lastOffsetToScan = *max;
     }
 
-    auto numOffsetsToScan = lastOffsetToScan - firstOffsetToScan + 1;
-    std::vector<string_offset_t> offsets(numOffsetsToScan + 1);
+    auto offsets =
+        allocateOffsetsBuffer(firstOffsetToScan, lastOffsetToScan, offsetState.metadata.numValues);
+    const uint64_t numOffsetsToScan = offsets.size() - 1;
     scanOffsets(offsetState, offsets.data(), firstOffsetToScan, numOffsetsToScan,
         dataState.metadata.numValues);
 
     std::vector<std::pair<string_index_t, string_index_t>> mapping;
     mapping.reserve(indexesToScan.size());
     for (const auto indexToScan : indexesToScan) {
-        auto startOffset = offsets[indexToScan - firstOffsetToScan];
-        auto endOffset = offsets[indexToScan - firstOffsetToScan + 1];
+        const uint64_t relIdx = static_cast<uint64_t>(indexToScan) - firstOffsetToScan;
+        auto startOffset = offsets[relIdx];
+        auto endOffset = offsets[relIdx + 1];
         if (startOffset > dataState.metadata.numValues || endOffset < startOffset ||
             endOffset > dataState.metadata.numValues) [[unlikely]] {
             throw StorageException(
