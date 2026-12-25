@@ -74,11 +74,12 @@ static std::unique_ptr<ColumnPredicate> tryConvertToConstColumnPredicate(const E
             return nullptr;
         }
         auto value = predicate.getChild(0)->constCast<LiteralExpression>().getValue();
+        const auto type = value.getDataType().getPhysicalType();
         // For NaN, literal < column is true while column > literal is false.
         // Reversing these comparisons would let finite bounds hide matching rows.
         if ((predicate.expressionType == ExpressionType::LESS_THAN ||
                 predicate.expressionType == ExpressionType::LESS_THAN_EQUALS) &&
-            LogicalTypeUtils::isFloatingPoint(value.getDataType().getLogicalTypeID())) {
+            (type == PhysicalTypeID::FLOAT || type == PhysicalTypeID::DOUBLE)) {
             return nullptr;
         }
         auto expressionType =
