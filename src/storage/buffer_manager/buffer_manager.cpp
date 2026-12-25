@@ -63,6 +63,16 @@ void EvictionQueue::clear(std::atomic<EvictionCandidate>& candidate) {
     KU_UNREACHABLE;
 }
 
+bool EvictionQueue::tryClear(std::atomic<EvictionCandidate>& candidate,
+    const EvictionCandidate& expected) {
+    auto current = expected;
+    if (candidate.compare_exchange_strong(current, EMPTY)) {
+        size--;
+        return true;
+    }
+    return false;
+}
+
 BufferManager::BufferManager(const std::string& databasePath, const std::string& spillToDiskPath,
     uint64_t bufferPoolSize, uint64_t maxDBSize, VirtualFileSystem* vfs, bool readOnly)
     : bufferPoolSize{bufferPoolSize}, evictionQueue{bufferPoolSize / LBUG_PAGE_SIZE},
@@ -185,14 +195,7 @@ void handleAccessViolation(unsigned int exceptionCode, PEXCEPTION_POINTERS excep
 // Returns true if the function completes successfully
 inline bool try_func(const std::function<void(uint8_t*)>& func, uint8_t* frame,
     const std::array<std::unique_ptr<VMRegion>, 2>& vmRegions [[maybe_unused]],
-    PageSizeClass pageSizeClass [[maybe_unused]], [[maybe_unused]] PageState* pageState) {
-#if BM_MALLOC
-    if (frame == nullptr) {
-        return false;
-    }
-    pageState->addReader();
-#endif
-
+    PageSizeClass pageSizeClass [[maybe_unused]]) {
 #if defined(_WIN32) && !BM_MALLOC
     try {
 #endif
@@ -209,9 +212,6 @@ inline bool try_func(const std::function<void(uint8_t*)>& func, uint8_t* frame,
         }
     }
 #endif
-#if BM_MALLOC
-    pageState->removeReader();
-#endif
     return true;
 }
 
@@ -226,10 +226,24 @@ void BufferManager::optimisticRead(FileHandle& fileHandle, page_idx_t pageIdx,
         auto currStateAndVersion = pageState->getStateAndVersion();
         switch (PageState::getState(currStateAndVersion)) {
         case PageState::UNLOCKED: {
-            if (!try_func(func, getFrame(fileHandle, pageIdx), vmRegions,
-                    fileHandle.getPageSizeClass(), pageState)) {
+#if BM_MALLOC
+            // Register reader with RAII before rechecking state/version and fetching the heap
+            // pointer: guarantees removeReader() on throw and closes the TOCTOU gap with
+            // concurrent eviction/removal.
+            PageState::ReaderGuard readerGuard(*pageState);
+            auto* frame = readerGuard.acquireFrame(currStateAndVersion);
+            if (frame == nullptr) {
                 continue;
             }
+            if (!try_func(func, frame, vmRegions, fileHandle.getPageSizeClass())) {
+                continue;
+            }
+#else
+            if (!try_func(func, getFrame(fileHandle, pageIdx), vmRegions,
+                    fileHandle.getPageSizeClass())) {
+                continue;
+            }
+#endif
             if (pageState->getStateAndVersion() == currStateAndVersion) {
                 return;
             }
@@ -283,6 +297,13 @@ uint64_t BufferManager::evictPages() {
             if (!evictionCandidate.isEvictable(pageStateAndVersion)) {
                 if (evictionCandidate.isSecondChanceEvictable(pageStateAndVersion)) {
                     pageState->tryMark(pageStateAndVersion);
+                } else if (evictionCandidate.isEvicted(pageStateAndVersion)) {
+                    // Remove evicted candidate from queue. Lock page before clearing to avoid
+                    // data races with other threads that might re-add or evict the same slot.
+                    if (pageState->tryLock(pageStateAndVersion)) {
+                        evictionQueue.tryClear(candidate, evictionCandidate);
+                        pageState->resetToEvicted();
+                    }
                 }
                 continue;
             }
@@ -427,6 +448,7 @@ uint64_t BufferManager::tryEvictPage(std::atomic<EvictionCandidate>& _candidate)
     }
     if (fileHandles[candidate.fileIdx]->isInMemoryMode()) {
         // Cannot flush pages under in memory mode.
+        pageState.unlockUnchanged();
         return 0;
     }
     // At this point, the page is LOCKED, and we have exclusive access to the eviction candidate.
@@ -436,8 +458,8 @@ uint64_t BufferManager::tryEvictPage(std::atomic<EvictionCandidate>& _candidate)
     fileHandle.flushPageIfDirtyWithoutLock(candidate.pageIdx);
     auto numBytesFreed = fileHandle.getPageSize();
     releaseFrameForPage(fileHandle, candidate.pageIdx);
-    pageState.resetToEvicted();
     evictionQueue.clear(_candidate);
+    pageState.resetToEvicted();
     return numBytesFreed;
 }
 
@@ -480,20 +502,45 @@ void BufferManager::removePageFromFrameIfNecessary(FileHandle& fileHandle, page_
     removePageFromFrame(fileHandle, pageIdx, false /* do not flush */);
 }
 
-// NOTE: We assume the page is not pinned (locked) here.
+// NOTE: We assume the page is not pinned by the caller here; a concurrent evictor or pin holder
+// may briefly hold LOCKED, so wait on LOCKED, retry only from UNLOCKED/MARKED, and return without
+// releasing or decrementing usedMemory if the page is already EVICTED.
 void BufferManager::removePageFromFrame(FileHandle& fileHandle, page_idx_t pageIdx,
     bool shouldFlush) {
     auto pageState = fileHandle.getPageState(pageIdx);
-    if (PageState::getState(pageState->getStateAndVersion()) == PageState::EVICTED) {
-        return;
+    while (true) {
+        auto currStateAndVersion = pageState->getStateAndVersion();
+        switch (PageState::getState(currStateAndVersion)) {
+        case PageState::EVICTED: {
+            return;
+        }
+        case PageState::UNLOCKED:
+        case PageState::MARKED: {
+            if (pageState->tryLock(currStateAndVersion)) {
+#if BM_MALLOC
+                while (pageState->getReaderCount() > 0) {
+                    std::this_thread::yield();
+                }
+#endif
+                if (shouldFlush) {
+                    fileHandle.flushPageIfDirtyWithoutLock(pageIdx);
+                }
+                releaseFrameForPage(fileHandle, pageIdx);
+                freeUsedMemory(fileHandle.getPageSize());
+                pageState->resetToEvicted();
+                return;
+            }
+            break;
+        }
+        case PageState::LOCKED: {
+            std::this_thread::yield();
+            break;
+        }
+        default: {
+            KU_UNREACHABLE;
+        }
+        }
     }
-    pageState->spinLock(pageState->getStateAndVersion());
-    if (shouldFlush) {
-        fileHandle.flushPageIfDirtyWithoutLock(pageIdx);
-    }
-    releaseFrameForPage(fileHandle, pageIdx);
-    freeUsedMemory(fileHandle.getPageSize());
-    pageState->resetToEvicted();
 }
 
 uint64_t BufferManager::freeUsedMemory(uint64_t size) {

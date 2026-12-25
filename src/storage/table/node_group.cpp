@@ -368,11 +368,11 @@ void NodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInGroup,
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 bool NodeGroup::delete_(const Transaction* transaction, row_idx_t rowIdxInGroup) {
-    ChunkedNodeGroup* groupToDelete = nullptr;
-    {
-        const auto lock = chunkedGroups.lock();
-        groupToDelete = findChunkedGroupFromRowIdx(lock, rowIdxInGroup);
-    }
+    // Hold the chunked-groups lock for the whole delete, as scans, commit and rollback do. The
+    // delete may create the chunked group's version info and allocates a vector's deletion
+    // versions after publishing its deletion status; a scan must not observe either halfway.
+    const auto lock = chunkedGroups.lock();
+    auto* groupToDelete = findChunkedGroupFromRowIdx(lock, rowIdxInGroup);
     KU_ASSERT(groupToDelete);
     const auto rowIdxInChunkedGroup = rowIdxInGroup - groupToDelete->getStartRowIdx();
     return groupToDelete->delete_(transaction, rowIdxInChunkedGroup);
@@ -427,8 +427,12 @@ void NodeGroup::checkpoint(MemoryManager& memoryManager, NodeGroupCheckpointStat
     if (checkpointedVersionInfo->getNumDeletions(&DUMMY_CHECKPOINT_TRANSACTION, 0, numRows) ==
         numRows - firstGroup->getStartRowIdx()) {
         reclaimStorage(state.pageAllocator, lock);
+        std::vector<LogicalType> checkpointedTypes;
+        for (const auto columnID : state.columnIDs) {
+            checkpointedTypes.push_back(dataTypes[columnID].copy());
+        }
         checkpointedChunkedGroup =
-            ChunkedNodeGroup::flushEmpty(memoryManager, dataTypes, enableCompression,
+            ChunkedNodeGroup::flushEmpty(memoryManager, checkpointedTypes, enableCompression,
                 StorageConfig::CHUNKED_NODE_GROUP_CAPACITY, numRows, state.pageAllocator);
     } else {
         if (hasPersistentData) {
@@ -500,10 +504,10 @@ std::unique_ptr<ChunkedNodeGroup> NodeGroup::checkpointInMemAndOnDisk(MemoryMana
         std::vector<ChunkCheckpointState> chunkCheckpointStates;
         if (columnHasUpdates) {
             scanCommittedUpdatesForColumn(chunkCheckpointStates, memoryManager, lock, columnID,
-                state.columns[columnID]);
+                state.columns[i]);
         }
         if (numInsertedRows > 0) {
-            chunkCheckpointStates.emplace_back(insertChunkedGroup->moveColumnChunk(columnID),
+            chunkCheckpointStates.emplace_back(insertChunkedGroup->moveColumnChunk(i),
                 numPersistentRows, numInsertedRows);
         }
         firstGroup->getColumnChunk(columnID).checkpoint(*state.columns[i],

@@ -8,8 +8,9 @@ void PatternCreationInfo::updateID(common::executor_id_t executorID,
     if (!executorInfo.contains(executorID)) {
         return;
     }
-    auto ftColIndex = executorInfo.at(executorID);
-    *(common::nodeID_t*)(tuple + ftColIndex * sizeof(common::nodeID_t)) = nodeID;
+    for (auto ftColIndex : executorInfo.at(executorID)) {
+        *(common::nodeID_t*)(tuple + ftColIndex * sizeof(common::nodeID_t)) = nodeID;
+    }
 }
 
 PatternCreationInfoTable::PatternCreationInfoTable(storage::MemoryManager& memoryManager,

@@ -17,5 +17,15 @@ add_executable(input_validation_test input_validation_test.cpp)
 target_link_libraries(input_validation_test PRIVATE GTEST_LIB lbug)
 gtest_discover_tests(input_validation_test DISCOVERY_TIMEOUT 600 DISCOVERY_MODE PRE_TEST)
 
+add_executable(upstream_storage_backports_test upstream_storage_backports_test.cpp)
+target_link_libraries(upstream_storage_backports_test PRIVATE GTEST_LIB lbug)
+target_include_directories(upstream_storage_backports_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party/alp/include)
+gtest_discover_tests(upstream_storage_backports_test DISCOVERY_TIMEOUT 600 DISCOVERY_MODE PRE_TEST)
+
+add_executable(bm_malloc_page_state_test bm_malloc_page_state_test.cpp)
+target_compile_definitions(bm_malloc_page_state_test PRIVATE BM_MALLOC=1)
+target_link_libraries(bm_malloc_page_state_test PRIVATE GTEST_LIB)
+gtest_discover_tests(bm_malloc_page_state_test DISCOVERY_TIMEOUT 600 DISCOVERY_MODE PRE_TEST)
+
 add_executable(simd_capabilities_test simd_capabilities_test.cpp)
 add_test(NAME SimdCapabilitiesTest COMMAND simd_capabilities_test)

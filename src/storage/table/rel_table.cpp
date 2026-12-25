@@ -311,14 +311,14 @@ std::vector<RelDataDirection> RelTable::getStorageDirections() const {
 
 bool RelTable::checkIfNodeHasRels(Transaction* transaction, RelDataDirection direction,
     ValueVector* srcNodeIDVector) const {
-    bool hasRels = false;
+    // Throws for BWD on a forward-only table, which the local table has no index for.
+    const auto tableData = getDirectedTableData(direction);
     const auto localTable = transaction->getLocalStorage()->getLocalTable(tableID);
-    if (localTable) {
-        hasRels = localTable->cast<LocalRelTable>().checkIfNodeHasRels(srcNodeIDVector, direction);
+    if (localTable &&
+        localTable->cast<LocalRelTable>().checkIfNodeHasRels(srcNodeIDVector, direction)) {
+        return true;
     }
-    hasRels = hasRels ||
-              getDirectedTableData(direction)->checkIfNodeHasRels(transaction, srcNodeIDVector);
-    return hasRels;
+    return tableData->checkIfNodeHasRels(transaction, srcNodeIDVector);
 }
 
 void RelTable::throwIfNodeHasRels(Transaction* transaction, RelDataDirection direction,

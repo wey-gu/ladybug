@@ -1,6 +1,7 @@
 #include "storage/table/dictionary_chunk.h"
 
 #include "common/constants.h"
+#include "common/exception/storage.h"
 #include "common/serializer/deserializer.h"
 #include "common/serializer/serializer.h"
 #include "storage/enums/residency_state.h"
@@ -40,16 +41,32 @@ void DictionaryChunk::resetToEmpty() {
 }
 
 uint64_t DictionaryChunk::getStringLength(string_index_t index) const {
-    if (stringDataChunk->getNumValues() == 0) {
-        return 0;
+    const auto range = getStringRange(index);
+    return range.endOffset - range.startOffset;
+}
+
+DictionaryChunk::StringRange DictionaryChunk::getStringRange(string_index_t index) const {
+    const auto numOffsets = offsetChunk->getNumValues();
+    if (index >= numOffsets) [[unlikely]] {
+        throw StorageException("String dictionary index is outside the offset table.");
     }
-    if (index + 1 < offsetChunk->getNumValues()) {
-        KU_ASSERT(offsetChunk->getValue<string_offset_t>(index + 1) >=
-                  offsetChunk->getValue<string_offset_t>(index));
-        return offsetChunk->getValue<string_offset_t>(index + 1) -
-               offsetChunk->getValue<string_offset_t>(index);
+
+    const auto startOffset = offsetChunk->getValue<string_offset_t>(index);
+    const auto nextIndex = static_cast<uint64_t>(index) + 1;
+    const auto endOffset = nextIndex < numOffsets ?
+                               offsetChunk->getValue<string_offset_t>(nextIndex) :
+                               stringDataChunk->getNumValues();
+    validateStringRange(startOffset, endOffset);
+    return {startOffset, endOffset};
+}
+
+void DictionaryChunk::validateStringRange(string_offset_t startOffset,
+    string_offset_t endOffset) const {
+    const auto dataSize = stringDataChunk->getNumValues();
+    if (startOffset > dataSize || endOffset > dataSize || endOffset < startOffset) [[unlikely]] {
+        throw StorageException(
+            "String dictionary contains a non-monotonic or out-of-range string offset.");
     }
-    return stringDataChunk->getNumValues() - offsetChunk->getValue<string_offset_t>(index);
 }
 
 DictionaryChunk::string_index_t DictionaryChunk::appendString(std::string_view val) {
@@ -80,15 +97,37 @@ DictionaryChunk::string_index_t DictionaryChunk::appendString(std::string_view v
 }
 
 std::string_view DictionaryChunk::getString(string_index_t index) const {
-    KU_ASSERT(index < offsetChunk->getNumValues());
-    const auto startOffset = offsetChunk->getValue<string_offset_t>(index);
-    const auto length = getStringLength(index);
-    return std::string_view(reinterpret_cast<const char*>(stringDataChunk->getData()) + startOffset,
-        length);
+    const auto range = getStringRange(index);
+    return std::string_view(reinterpret_cast<const char*>(stringDataChunk->getData()) +
+                                range.startOffset,
+        range.endOffset - range.startOffset);
 }
 
 bool DictionaryChunk::sanityCheck() const {
-    return offsetChunk->getNumValues() <= offsetChunk->getNumValues();
+    if (!stringDataChunk->sanityCheck() || !offsetChunk->sanityCheck()) {
+        return false;
+    }
+
+    const auto numOffsets = offsetChunk->getNumValues();
+    if (numOffsets == 0) {
+        return stringDataChunk->getNumValues() == 0;
+    }
+
+    try {
+        if (offsetChunk->getValue<string_offset_t>(0) != 0) {
+            return false;
+        }
+        for (uint64_t index = 0; index < numOffsets; ++index) {
+            const auto startOffset = offsetChunk->getValue<string_offset_t>(index);
+            const auto endOffset = index + 1 < numOffsets ?
+                                       offsetChunk->getValue<string_offset_t>(index + 1) :
+                                       stringDataChunk->getNumValues();
+            validateStringRange(startOffset, endOffset);
+        }
+    } catch (const StorageException&) {
+        return false;
+    }
+    return true;
 }
 
 void DictionaryChunk::resetNumValuesFromMetadata() {
