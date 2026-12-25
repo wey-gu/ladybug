@@ -12,6 +12,7 @@
 #include <mutex>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -837,20 +838,51 @@ TEST_F(UpstreamStorageBackportsTest, EvictedDirtyPageNotFlushedOverDiskData) {
     std::array<uint8_t, LBUG_PAGE_SIZE> readBack{};
     fh->readPageFromDisk(readBack.data(), pageIdx);
     EXPECT_EQ(readBack, onDisk);
+
+    // Packed-state rollover boundary: incrementing the max 55-bit version must not carry into
+    // bit 55 (DIRTY_MASK).
+    constexpr uint64_t kMaxCleanVersion = (uint64_t{1} << 55) - 1;
+    constexpr uint64_t kDirtyBit = uint64_t{1} << 55;
+    const auto rolled =
+        PageState::nextEvictedStateAndVersion((PageState::LOCKED << 56) | kMaxCleanVersion);
+    EXPECT_EQ(PageState::getState(rolled), PageState::EVICTED);
+    EXPECT_EQ(rolled & kDirtyBit, 0u);
+    EXPECT_EQ(PageState::getVersion(rolled), 0u);
 }
 
 // Follow-up P2 regression for DictionaryColumn::scan / materializeToStringChunkDictionary:
 // Corrupt dictionary indices (including {0, UINT32_MAX} which wraps uint32_t span arithmetic to 0,
-// and large out-of-range indices) must throw StorageException before allocating the offsets buffer
-// or indexing out of bounds.
+// first out-of-bounds index, and large out-of-range indices) must throw StorageException BEFORE
+// requesting any offset-buffer allocation, while the last valid index succeeds as a control.
 TEST_F(UpstreamStorageBackportsTest, DictionaryColumnRejectsOutOfRangeAndWraparoundIndices) {
+    struct ScopedAllocationObserver {
+        static std::vector<uint64_t>& requests() {
+            static std::vector<uint64_t> log;
+            return log;
+        }
+        static void onAllocate(uint64_t requestedElements) {
+            requests().push_back(requestedElements);
+            if (requestedElements > 1024) {
+                throw std::runtime_error("unexpected oversized dictionary offset allocation");
+            }
+        }
+        ScopedAllocationObserver() {
+            requests().clear();
+            DictionaryColumn::setOffsetBufferAllocationObserverForTest(&onAllocate);
+        }
+        ~ScopedAllocationObserver() {
+            DictionaryColumn::setOffsetBufferAllocationObserverForTest(nullptr);
+            requests().clear();
+        }
+    };
+
     auto* mm = database->getMemoryManager();
     auto* sm = database->getStorageManager();
     PageManager pageManager{sm->getDataFH()};
     StringColumn col{"corrupt_dict", LogicalType::STRING(), sm->getDataFH(), mm,
         &sm->getShadowFile(), false /*enableCompression*/};
 
-    auto buildCorruptChunk = [&](DictionaryChunk::string_index_t badIndex) {
+    auto buildChunkWithIndexAtRow1 = [&](DictionaryChunk::string_index_t row1Index) {
         auto chunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
             false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
             true /*hasNullData*/);
@@ -862,18 +894,50 @@ TEST_F(UpstreamStorageBackportsTest, DictionaryColumnRejectsOutOfRangeAndWraparo
         StringVector::addString(&vec, 2, "gamma");
         chunk->append(&vec, chunkState->getSelVector());
         auto& strChunk = chunk->cast<StringChunkData>();
-        strChunk.getIndexColumnChunk()->setValue<DictionaryChunk::string_index_t>(badIndex, 1);
+        strChunk.getIndexColumnChunk()->setValue<DictionaryChunk::string_index_t>(row1Index, 1);
         chunk->flush(pageManager);
         return chunk;
     };
 
-    const std::array<DictionaryChunk::string_index_t, 2> badIndices = {
-        std::numeric_limits<DictionaryChunk::string_index_t>::max(),
+    ScopedAllocationObserver observer;
+
+    // Control: row 1 points to the last valid dictionary index (2 = "gamma"). Both paths must
+    // allocate exactly (last - first + 2) = 4 elements and return {"alpha", "gamma"}.
+    {
+        auto validChunk = buildChunkWithIndexAtRow1(2u);
+        ChunkState state;
+        state.column = &col;
+        state.segmentStates.resize(1);
+        validChunk->initializeScanState(state.segmentStates[0], &col);
+
+        auto vecState = std::make_shared<DataChunkState>();
+        ValueVector outVec{LogicalType::STRING(), mm, vecState};
+        vecState->getSelVectorUnsafe().setSelSize(2);
+        ScopedAllocationObserver::requests().clear();
+        col.scan(state, 0 /*startRow*/, 2 /*numRows*/, &outVec, 0 /*offset*/);
+        EXPECT_EQ(outVec.getValue<ku_string_t>(0).getAsString(), "alpha");
+        EXPECT_EQ(outVec.getValue<ku_string_t>(1).getAsString(), "gamma");
+        EXPECT_EQ(ScopedAllocationObserver::requests(), (std::vector<uint64_t>{4}));
+
+        auto outChunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
+            false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+            true /*hasNullData*/);
+        ScopedAllocationObserver::requests().clear();
+        col.scan(state, outChunk.get(), 0 /*offsetInChunk*/, 2 /*numValues*/);
+        auto& outStrChunk = outChunk->cast<StringChunkData>();
+        EXPECT_EQ(outStrChunk.getValue<std::string>(0), "alpha");
+        EXPECT_EQ(outStrChunk.getValue<std::string>(1), "gamma");
+        EXPECT_EQ(ScopedAllocationObserver::requests(), (std::vector<uint64_t>{4}));
+    }
+
+    const std::array<DictionaryChunk::string_index_t, 3> badIndices = {
+        3u,
         1000000000u,
+        std::numeric_limits<DictionaryChunk::string_index_t>::max(),
     };
 
     for (const auto badIndex : badIndices) {
-        auto chunk = buildCorruptChunk(badIndex);
+        auto chunk = buildChunkWithIndexAtRow1(badIndex);
         ChunkState state;
         state.column = &col;
         state.segmentStates.resize(1);
@@ -883,17 +947,24 @@ TEST_F(UpstreamStorageBackportsTest, DictionaryColumnRejectsOutOfRangeAndWraparo
         auto vecState = std::make_shared<DataChunkState>();
         ValueVector outVec{LogicalType::STRING(), mm, vecState};
         vecState->getSelVectorUnsafe().setSelSize(2);
+        ScopedAllocationObserver::requests().clear();
         EXPECT_THROW(col.scan(state, 0 /*startRow*/, 2 /*numRows*/, &outVec, 0 /*offset*/),
             StorageException)
             << "DictionaryColumn::scan did not reject corrupt index " << badIndex;
+        EXPECT_TRUE(ScopedAllocationObserver::requests().empty())
+            << "DictionaryColumn::scan attempted allocation before validating index " << badIndex;
 
         // Path 2: Partial chunk scan -> DictionaryColumn::materializeToStringChunkDictionary().
         auto outChunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
             false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
             true /*hasNullData*/);
+        ScopedAllocationObserver::requests().clear();
         EXPECT_THROW(col.scan(state, outChunk.get(), 0 /*offsetInChunk*/, 2 /*numValues*/),
             StorageException)
             << "materializeToStringChunkDictionary did not reject corrupt index " << badIndex;
+        EXPECT_TRUE(ScopedAllocationObserver::requests().empty())
+            << "materializeToStringChunkDictionary attempted allocation before validating index "
+            << badIndex;
     }
 }
 

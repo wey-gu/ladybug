@@ -242,6 +242,19 @@ TEST(BmMallocPageStateTest, ResetToEvictedClearsDirtyBit) {
     EXPECT_FALSE(state.isDirty());
     EXPECT_EQ(state.getPage(), nullptr);
     EXPECT_EQ(PageState::getVersion(afterEvict), versionBeforeDirty + 1);
+
+    // Rollover boundary: incrementing the maximum 55-bit version ((1ULL << 55) - 1) must wrap
+    // cleanly to 0 without carrying into bit 55 (DIRTY_MASK).
+    constexpr uint64_t kMaxCleanVersion = (uint64_t{1} << 55) - 1;
+    constexpr uint64_t kDirtyBit = uint64_t{1} << 55;
+    for (const uint64_t input :
+        {(PageState::LOCKED << 56) | kMaxCleanVersion,
+            (PageState::LOCKED << 56) | kDirtyBit | kMaxCleanVersion}) {
+        const auto rolled = PageState::nextEvictedStateAndVersion(input);
+        EXPECT_EQ(PageState::getState(rolled), PageState::EVICTED);
+        EXPECT_EQ(rolled & kDirtyBit, 0u);
+        EXPECT_EQ(PageState::getVersion(rolled), 0u);
+    }
 }
 
 } // namespace

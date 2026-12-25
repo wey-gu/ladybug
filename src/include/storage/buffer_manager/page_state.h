@@ -39,6 +39,12 @@ public:
     static uint64_t updateStateAndIncrementVersion(uint64_t oldStateAndVersion, uint64_t newState) {
         return (((oldStateAndVersion << 8) >> 8) + 1) | (newState << NUM_BITS_TO_SHIFT_FOR_STATE);
     }
+    static uint64_t nextEvictedStateAndVersion(uint64_t oldStateAndVersion) {
+        // Mask DIRTY_MASK both before and after incrementing so an evicted page never retains
+        // DIRTY_MASK and a 55-bit version rollover cannot carry into bit 55.
+        return updateStateAndIncrementVersion(oldStateAndVersion & ~DIRTY_MASK, EVICTED) &
+               ~DIRTY_MASK;
+    }
     void spinLock(uint64_t oldStateAndVersion) {
         while (true) {
             if (getState(oldStateAndVersion) == LOCKED) {
@@ -99,8 +105,7 @@ public:
         // Clear DIRTY_MASK before publishing EVICTED so an evicted page whose frame was released
         // without flushing (e.g. removePageFromFrame(..., shouldFlush=false)) is never flushed by
         // flushAllDirtyPagesInFrames() and never leaks DIRTY_MASK into getVersion().
-        stateAndVersion.store(
-            updateStateAndIncrementVersion(stateAndVersion.load() & ~DIRTY_MASK, EVICTED),
+        stateAndVersion.store(nextEvictedStateAndVersion(stateAndVersion.load()),
             std::memory_order_release);
     }
 

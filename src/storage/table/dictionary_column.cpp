@@ -1,6 +1,7 @@
 #include "storage/table/dictionary_column.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 
@@ -24,6 +25,33 @@ namespace storage {
 
 using string_index_t = DictionaryChunk::string_index_t;
 using string_offset_t = DictionaryChunk::string_offset_t;
+
+namespace {
+std::atomic<DictionaryColumn::OffsetBufferAllocationObserver> offsetBufferAllocationObserver{
+    nullptr};
+} // namespace
+
+void DictionaryColumn::setOffsetBufferAllocationObserverForTest(
+    OffsetBufferAllocationObserver observer) {
+    offsetBufferAllocationObserver.store(observer, std::memory_order_release);
+}
+
+std::vector<string_offset_t> DictionaryColumn::allocateOffsetsBuffer(
+    string_index_t firstOffsetToScan, string_index_t lastOffsetToScan,
+    uint64_t numDictionaryOffsets) {
+    // Validate the dictionary index range before allocating `offsets` so a corrupt index cannot
+    // wrap 32-bit span arithmetic to 0 (bypassing scanOffsets) or trigger an unbounded allocation.
+    if (lastOffsetToScan >= numDictionaryOffsets) [[unlikely]] {
+        throw StorageException("String dictionary index is outside the offset table.");
+    }
+    const uint64_t numOffsetsToScan =
+        static_cast<uint64_t>(lastOffsetToScan) - firstOffsetToScan + 1;
+    const uint64_t bufferSize = numOffsetsToScan + 1;
+    if (auto* observer = offsetBufferAllocationObserver.load(std::memory_order_acquire)) {
+        observer(bufferSize);
+    }
+    return std::vector<string_offset_t>(bufferSize);
+}
 
 DictionaryColumn::DictionaryColumn(const std::string& name, FileHandle* dataFH, MemoryManager* mm,
     ShadowFile* shadowFile, bool enableCompression) {
@@ -102,17 +130,12 @@ void DictionaryColumn::scan(const SegmentState& offsetState, const SegmentState&
     // This would also let us use the same optimization for the data column,
     // where the worst case for the current method is much worse
 
-    // Validate the dictionary index range before allocating `offsets` so a corrupt index cannot
-    // wrap 32-bit span arithmetic to 0 (bypassing scanOffsets) or trigger an unbounded allocation.
-    if (lastOffsetToScan >= offsetState.metadata.numValues) [[unlikely]] {
-        throw StorageException("String dictionary index is outside the offset table.");
-    }
     // Note that the list will contain duplicates when indices are duplicated.
     // Each distinct value is scanned once, and re-used when writing to each output value
-    const uint64_t numOffsetsToScan =
-        static_cast<uint64_t>(lastOffsetToScan) - firstOffsetToScan + 1;
     // One extra offset to scan for the end offset of the last string
-    std::vector<string_offset_t> offsets(numOffsetsToScan + 1);
+    auto offsets =
+        allocateOffsetsBuffer(firstOffsetToScan, lastOffsetToScan, offsetState.metadata.numValues);
+    const uint64_t numOffsetsToScan = offsets.size() - 1;
     scanOffsets(offsetState, offsets.data(), firstOffsetToScan, numOffsetsToScan,
         dataState.metadata.numValues);
 
@@ -160,12 +183,9 @@ DictionaryColumn::materializeToStringChunkDictionary(const SegmentState& offsetS
         lastOffsetToScan = *max;
     }
 
-    if (lastOffsetToScan >= offsetState.metadata.numValues) [[unlikely]] {
-        throw StorageException("String dictionary index is outside the offset table.");
-    }
-    const uint64_t numOffsetsToScan =
-        static_cast<uint64_t>(lastOffsetToScan) - firstOffsetToScan + 1;
-    std::vector<string_offset_t> offsets(numOffsetsToScan + 1);
+    auto offsets =
+        allocateOffsetsBuffer(firstOffsetToScan, lastOffsetToScan, offsetState.metadata.numValues);
+    const uint64_t numOffsetsToScan = offsets.size() - 1;
     scanOffsets(offsetState, offsets.data(), firstOffsetToScan, numOffsetsToScan,
         dataState.metadata.numValues);
 
