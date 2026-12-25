@@ -252,6 +252,13 @@ TEST_F(UpstreamStorageBackportsTest, FloatNaNAndNegativeZeroSurviveCheckpoint) {
                 rRows[2].find("NaN") != std::string::npos)
         << "Expected NaN at row 3, got: " << rRows[2];
 
+    for (const auto* setting : {"CALL enable_zone_map=true;", "CALL enable_zone_map=false;"}) {
+        execOk(setting);
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d <> 5.0 RETURN t.k;"),
+            (std::vector<std::string>{"3\n"}))
+            << setting;
+    }
+
     // Direct metadata test for mixed -0.0 and +0.0 (equal under ==, distinct bitwise).
     const std::vector<double> mixedZero = {-0.0, 0.0, -0.0, 0.0};
     const std::span<const uint8_t> zeroBytes{

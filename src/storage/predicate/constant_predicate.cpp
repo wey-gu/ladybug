@@ -1,5 +1,7 @@
 #include "storage/predicate/constant_predicate.h"
 
+#include <type_traits>
+
 #include "common/type_utils.h"
 #include "function/comparison/comparison_functions.h"
 #include "storage/compression/compression.h"
@@ -34,6 +36,10 @@ ZoneMapCheckResult checkZoneMapSwitch(const MergedColumnChunkStats& mergedStats,
             }
         } break;
         case ExpressionType::NOT_EQUALS: {
+            // Floating-point extrema omit NaNs, which still satisfy inequality.
+            if constexpr (std::is_floating_point_v<T>) {
+                break;
+            }
             if (Equals::operation<T>(constant, min) && Equals::operation<T>(constant, max)) {
                 return ZoneMapCheckResult::SKIP_SCAN;
             }
