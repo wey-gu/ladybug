@@ -52,6 +52,9 @@ DictionaryChunk::StringRange DictionaryChunk::getStringRange(string_index_t inde
     }
 
     const auto startOffset = offsetChunk->getValue<string_offset_t>(index);
+    if (index == 0 && startOffset != 0) [[unlikely]] {
+        throw StorageException("String dictionary has an invalid first offset.");
+    }
     const auto nextIndex = static_cast<uint64_t>(index) + 1;
     const auto endOffset = nextIndex < numOffsets ?
                                offsetChunk->getValue<string_offset_t>(nextIndex) :

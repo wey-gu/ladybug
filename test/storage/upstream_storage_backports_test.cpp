@@ -24,7 +24,11 @@
 #endif
 
 #include "common/constants.h"
+#include "common/exception/buffer_manager.h"
+#include "common/exception/io.h"
 #include "common/exception/storage.h"
+#include "common/file_system/local_file_system.h"
+#include "common/file_system/virtual_file_system.h"
 #include "common/types/types.h"
 #include "gtest/gtest.h"
 #include "main/connection.h"
@@ -1079,6 +1083,349 @@ TEST_F(UpstreamStorageBackportsTest, CopyNodeRollbackWithExistingRowsPreservesCo
     reopen();
     EXPECT_EQ(queryRows("MATCH (q:Q) RETURN q.id, q.name ORDER BY q.id;"),
         (std::vector<std::string>{"1|alice\n", "2|bob\n", "3|charlie\n"}));
+}
+
+struct FaultInjectingFileInfo final : FileInfo {
+    FaultInjectingFileInfo(std::string path, FileSystem* fs, std::unique_ptr<FileInfo> inner)
+        : FileInfo{std::move(path), fs}, inner{std::move(inner)} {}
+
+    std::unique_ptr<FileInfo> inner;
+};
+
+class FaultInjectingFileSystem final : public FileSystem {
+public:
+    FaultInjectingFileSystem(std::string targetPath, std::string homeDir)
+        : FileSystem{homeDir}, targetPath{std::move(targetPath)}, localFS{std::move(homeDir)} {}
+
+    bool canHandleFile(const std::string_view path) const override { return path == targetPath; }
+
+    std::unique_ptr<FileInfo> openFile(const std::string& path, FileOpenFlags flags,
+        main::ClientContext* context = nullptr) override {
+        return std::make_unique<FaultInjectingFileInfo>(path, this,
+            localFS.openFile(path, flags, context));
+    }
+
+    void syncFile(const FileInfo& fileInfo) const override {
+        fileInfo.constCast<FaultInjectingFileInfo>().inner->syncFile();
+    }
+
+    mutable std::atomic<bool> failNextRead{false};
+    mutable std::atomic<bool> failNextWrite{false};
+
+protected:
+    void readFromFile(FileInfo& fileInfo, void* buffer, uint64_t numBytes,
+        uint64_t position) const override {
+        if (failNextRead.exchange(false, std::memory_order_acq_rel)) {
+            throw IOException("injected read I/O failure");
+        }
+        fileInfo.cast<FaultInjectingFileInfo>().inner->readFromFile(buffer, numBytes, position);
+    }
+
+    int64_t readFile(FileInfo& fileInfo, void* buf, size_t nbyte) const override {
+        return fileInfo.cast<FaultInjectingFileInfo>().inner->readFile(buf, nbyte);
+    }
+
+    void writeFile(FileInfo& fileInfo, const uint8_t* buffer, uint64_t numBytes,
+        uint64_t offset) const override {
+        if (failNextWrite.exchange(false, std::memory_order_acq_rel)) {
+            throw IOException("injected write I/O failure");
+        }
+        fileInfo.cast<FaultInjectingFileInfo>().inner->writeFile(buffer, numBytes, offset);
+    }
+
+    int64_t seek(FileInfo& fileInfo, uint64_t offset, int whence) const override {
+        return fileInfo.cast<FaultInjectingFileInfo>().inner->seek(offset, whence);
+    }
+
+    void truncate(FileInfo& fileInfo, uint64_t size) const override {
+        fileInfo.cast<FaultInjectingFileInfo>().inner->truncate(size);
+    }
+
+    uint64_t getFileSize(const FileInfo& fileInfo) const override {
+        return fileInfo.constCast<FaultInjectingFileInfo>().inner->getFileSize();
+    }
+
+private:
+    std::string targetPath;
+    LocalFileSystem localFS;
+};
+
+// Regression for BufferManager read I/O exception unwinding:
+// A thrown read error in claimAFrame()/cachePageIntoFrame() must unwind the LOCKED PageState,
+// frame ownership, and usedMemory reservation so retries and removal complete cleanly.
+TEST_F(UpstreamStorageBackportsTest, BufferManagerReadIOErrorUnwindsLockAndAccounting) {
+    const auto filePath = (testDirectory / "bm_read_io_error.db").string();
+    VirtualFileSystem vfs{testDirectory.string()};
+    auto faultFS = std::make_unique<FaultInjectingFileSystem>(filePath, testDirectory.string());
+    auto* faultFSPtr = faultFS.get();
+    vfs.registerFileSystem(std::move(faultFS));
+
+    constexpr uint64_t kMaxDBSize = 2 * LBUG_PAGE_SIZE * StorageConstants::PAGE_GROUP_SIZE;
+    BufferManager bm{testDirectory.string(), "", 2 * LBUG_PAGE_SIZE, kMaxDBSize, &vfs,
+        false /*readOnly*/};
+    auto* fh =
+        bm.getFileHandle(filePath, FileHandle::O_PERSISTENT_FILE_CREATE_NOT_EXISTS, &vfs, nullptr);
+
+    const auto pageIdx = fh->addNewPage();
+    std::array<uint8_t, LBUG_PAGE_SIZE> onDisk{};
+    onDisk.fill(0x5A);
+    fh->writePageToFile(onDisk.data(), pageIdx);
+
+    const auto baseUsedMemory = bm.getUsedMemory();
+    ASSERT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+
+    faultFSPtr->failNextRead.store(true, std::memory_order_release);
+    EXPECT_THROW(
+        fh->optimisticReadPage(pageIdx, [](uint8_t*) { FAIL() << "callback should not run"; }),
+        IOException);
+
+    // Check state and memory accounting BEFORE retrying.
+    ASSERT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+    EXPECT_FALSE(fh->getPageState(pageIdx)->isDirty());
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
+#if BM_MALLOC
+    EXPECT_EQ(fh->getPageState(pageIdx)->getPage(), nullptr);
+    EXPECT_EQ(fh->getPageState(pageIdx)->getReaderCount(), 0u);
+#endif
+
+    // Removal on an unwound evicted page must return immediately (never spin on LOCKED).
+    fh->removePageFromFrameIfNecessary(pageIdx);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
+
+    // Subsequent read succeeds once I/O recovers.
+    std::array<uint8_t, LBUG_PAGE_SIZE> observed{};
+    fh->optimisticReadPage(pageIdx,
+        [&](uint8_t* frame) { std::memcpy(observed.data(), frame, observed.size()); });
+    EXPECT_EQ(observed, onDisk);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory + LBUG_PAGE_SIZE);
+
+    fh->removePageFromFrameIfNecessary(pageIdx);
+    EXPECT_EQ(fh->getPageState(pageIdx)->getState(), PageState::EVICTED);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
+
+    // Also verify the pool-full / OOM path (claimAFrame() returning false) resets the target page
+    // to EVICTED exactly once inside pin()'s catch block without disturbing a concurrently held
+    // pinned page or leaking usedMemory.
+    const auto page1 = fh->addNewPage();
+    std::array<uint8_t, LBUG_PAGE_SIZE> onDisk1{};
+    onDisk1.fill(0x6B);
+    fh->writePageToFile(onDisk1.data(), page1);
+
+    ASSERT_NE(fh->pinPage(pageIdx, PageReadPolicy::READ_PAGE), nullptr);
+    ASSERT_EQ(bm.getUsedMemory(), baseUsedMemory + LBUG_PAGE_SIZE);
+    const auto versionBeforeOom =
+        PageState::getVersion(fh->getPageState(page1)->getStateAndVersion());
+    EXPECT_THROW(fh->pinPage(page1, PageReadPolicy::READ_PAGE), BufferManagerException);
+    ASSERT_EQ(fh->getPageState(page1)->getState(), PageState::EVICTED);
+    EXPECT_EQ(PageState::getVersion(fh->getPageState(page1)->getStateAndVersion()),
+        versionBeforeOom + 1);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory + LBUG_PAGE_SIZE);
+    fh->unpinPage(pageIdx);
+
+    // Once pageIdx is unpinned, pinning page1 succeeds and reads its on-disk data.
+    auto* frame1 = fh->pinPage(page1, PageReadPolicy::READ_PAGE);
+    ASSERT_NE(frame1, nullptr);
+    EXPECT_EQ(std::memcmp(frame1, onDisk1.data(), onDisk1.size()), 0);
+    fh->unpinPage(page1);
+    fh->removePageFromFrameIfNecessary(pageIdx);
+    fh->removePageFromFrameIfNecessary(page1);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
+}
+
+// Regression for BufferManager dirty eviction write failure unwinding:
+// A thrown write error during tryEvictPage() must unlock the victim while keeping it dirty and
+// resident, account for earlier evicted pages in the same batch, and unwind the caller's
+// reservation and LOCKED target page so retry, removal, and flush complete cleanly.
+TEST_F(UpstreamStorageBackportsTest,
+    BufferManagerDirtyEvictionWriteErrorKeepsVictimRetryableAndAccountingExact) {
+    const auto filePath = (testDirectory / "bm_dirty_evict_io_error.db").string();
+    VirtualFileSystem vfs{testDirectory.string()};
+    auto faultFS = std::make_unique<FaultInjectingFileSystem>(filePath, testDirectory.string());
+    auto* faultFSPtr = faultFS.get();
+    vfs.registerFileSystem(std::move(faultFS));
+
+    constexpr uint64_t kMaxDBSize = 2 * LBUG_PAGE_SIZE * StorageConstants::PAGE_GROUP_SIZE;
+    // 3 * LBUG_PAGE_SIZE fits 2 resident pages plus the 512-byte eviction queue overhead; pinning
+    // a 3rd page deterministically evicts both earlier pages in one batch.
+    BufferManager bm{testDirectory.string(), "", 3 * LBUG_PAGE_SIZE, kMaxDBSize, &vfs,
+        false /*readOnly*/};
+    auto* fh =
+        bm.getFileHandle(filePath, FileHandle::O_PERSISTENT_FILE_CREATE_NOT_EXISTS, &vfs, nullptr);
+
+    const auto page0 = fh->addNewPage();
+    const auto page1 = fh->addNewPage();
+    const auto page2 = fh->addNewPage();
+    std::array<uint8_t, LBUG_PAGE_SIZE> init0{}, init1{}, init2{}, dirty1{};
+    init0.fill(0x11);
+    init1.fill(0x22);
+    init2.fill(0x33);
+    dirty1.fill(0xDD);
+    fh->writePageToFile(init0.data(), page0);
+    fh->writePageToFile(init1.data(), page1);
+    fh->writePageToFile(init2.data(), page2);
+
+    const auto baseUsedMemory = bm.getUsedMemory();
+
+    // Load page0 (clean) and page1 (dirty) into the pool.
+    ASSERT_NE(fh->pinPage(page0, PageReadPolicy::READ_PAGE), nullptr);
+    fh->unpinPage(page0);
+    auto* frame1 = fh->pinPage(page1, PageReadPolicy::READ_PAGE);
+    ASSERT_NE(frame1, nullptr);
+    std::memcpy(frame1, dirty1.data(), dirty1.size());
+    fh->setLockedPageDirty(page1);
+    fh->unpinPage(page1);
+    ASSERT_EQ(bm.getUsedMemory(), baseUsedMemory + 2 * LBUG_PAGE_SIZE);
+
+    // Pinning page2 triggers eviction of page0 (clean, succeeds) and page1 (dirty, injected write
+    // error).
+    faultFSPtr->failNextWrite.store(true, std::memory_order_release);
+    EXPECT_THROW(fh->pinPage(page2, PageReadPolicy::READ_PAGE), IOException);
+
+    // Check state and accounting BEFORE retrying:
+    // - page0 was evicted cleanly in the same batch and accounted for;
+    // - page1 remains UNLOCKED, dirty, and resident with modified data intact;
+    // - page2 was unwound back to EVICTED and its reservation freed.
+    ASSERT_EQ(fh->getPageState(page0)->getState(), PageState::EVICTED);
+    ASSERT_EQ(fh->getPageState(page1)->getState(), PageState::UNLOCKED);
+    EXPECT_TRUE(fh->getPageState(page1)->isDirty());
+    ASSERT_EQ(fh->getPageState(page2)->getState(), PageState::EVICTED);
+    EXPECT_FALSE(fh->getPageState(page2)->isDirty());
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory + LBUG_PAGE_SIZE);
+
+    // On-disk page1 was not overwritten by the failed write.
+    std::array<uint8_t, LBUG_PAGE_SIZE> diskBuf{};
+    fh->readPageFromDisk(diskBuf.data(), page1);
+    EXPECT_EQ(diskBuf, init1);
+
+    // Subsequent optimisticRead sees the dirty in-memory contents without spinning.
+    std::array<uint8_t, LBUG_PAGE_SIZE> observed1{};
+    fh->optimisticReadPage(page1,
+        [&](uint8_t* frame) { std::memcpy(observed1.data(), frame, observed1.size()); });
+    EXPECT_EQ(observed1, dirty1);
+
+    // Subsequent flush and eviction/retry complete cleanly and persist dirty1 to disk.
+    fh->flushAllDirtyPagesInFrames();
+    EXPECT_FALSE(fh->getPageState(page1)->isDirty());
+    fh->readPageFromDisk(diskBuf.data(), page1);
+    EXPECT_EQ(diskBuf, dirty1);
+
+    // Also verify dirty eviction retry under pressure succeeds once writes recover:
+    frame1 = fh->pinPage(page1, PageReadPolicy::READ_PAGE);
+    std::array<uint8_t, LBUG_PAGE_SIZE> dirty1Retry{};
+    dirty1Retry.fill(0xEE);
+    std::memcpy(frame1, dirty1Retry.data(), dirty1Retry.size());
+    fh->setLockedPageDirty(page1);
+    fh->unpinPage(page1);
+    ASSERT_NE(fh->pinPage(page0, PageReadPolicy::READ_PAGE), nullptr);
+    fh->unpinPage(page0);
+    ASSERT_NE(fh->pinPage(page2, PageReadPolicy::READ_PAGE), nullptr);
+    fh->unpinPage(page2);
+    fh->flushAllDirtyPagesInFrames();
+    fh->readPageFromDisk(diskBuf.data(), page1);
+    EXPECT_EQ(diskBuf, dirty1Retry);
+
+    fh->removePageFromFrameIfNecessary(page0);
+    fh->removePageFromFrameIfNecessary(page1);
+    fh->removePageFromFrameIfNecessary(page2);
+    EXPECT_EQ(bm.getUsedMemory(), baseUsedMemory);
+}
+
+// Regression for partial dictionary reads when ID 0 has a non-zero first offset:
+// For bytes "helloworld" and monotone offsets [1, 5], ID 0 must be rejected with StorageException
+// across DictionaryChunk and DictionaryColumn lookup/materialization (matching full-scan and
+// sanityCheck), while a valid nonzero-ID partial slice continues to succeed.
+TEST_F(UpstreamStorageBackportsTest,
+    DictionaryRejectsNonZeroFirstOffsetOnIdZeroWhilePreservingNonZeroSlice) {
+    auto* mm = database->getMemoryManager();
+    auto* sm = database->getStorageManager();
+
+    // 1. In-memory DictionaryChunk path: corrupt monotone offsets [1, 5] over "helloworld".
+    {
+        DictionaryChunk dict{*mm, 4 /*capacity*/, false /*enableCompression*/,
+            ResidencyState::IN_MEMORY};
+        ASSERT_EQ(dict.appendString("hello"), 0u);
+        ASSERT_EQ(dict.appendString("world"), 1u);
+        EXPECT_TRUE(dict.sanityCheck());
+        EXPECT_EQ(dict.getString(0), "hello");
+        EXPECT_EQ(dict.getString(1), "world");
+
+        dict.getOffsetChunk()->setValue<DictionaryChunk::string_offset_t>(1u, 0u);
+        EXPECT_FALSE(dict.sanityCheck());
+        EXPECT_THROW(dict.getString(0), StorageException);
+        EXPECT_THROW(dict.getStringLength(0), StorageException);
+    }
+
+    // 2. Persisted DictionaryColumn partial lookup & partial materialization paths.
+    PageManager pageManager{sm->getDataFH()};
+    StringColumn col{"dict_first_zero", LogicalType::STRING(), sm->getDataFH(), mm,
+        &sm->getShadowFile(), false /*enableCompression*/};
+
+    auto buildPersistedChunk = [&](bool corruptFirstOffset) {
+        auto chunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
+            false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+            true /*hasNullData*/);
+        auto chunkState = std::make_shared<DataChunkState>();
+        ValueVector vec{LogicalType::STRING(), mm, chunkState};
+        chunkState->getSelVectorUnsafe().setSelSize(3);
+        StringVector::addString(&vec, 0, "hello");
+        StringVector::addString(&vec, 1, "world");
+        StringVector::addString(&vec, 2, "world");
+        chunk->append(&vec, chunkState->getSelVector());
+        auto& strChunk = chunk->cast<StringChunkData>();
+        if (corruptFirstOffset) {
+            strChunk.getDictionaryChunk()
+                .getOffsetChunk()
+                ->setValue<DictionaryChunk::string_offset_t>(1u, 0u);
+        }
+        chunk->flush(pageManager);
+        return chunk;
+    };
+
+    // Corrupt chunk: bytes "helloworld", offsets [1, 5]; partial read of row 0 (ID 0) must throw
+    // instead of silently returning "ello".
+    {
+        auto corruptChunk = buildPersistedChunk(true /*corruptFirstOffset*/);
+        ChunkState state;
+        state.column = &col;
+        state.segmentStates.resize(1);
+        corruptChunk->initializeScanState(state.segmentStates[0], &col);
+
+        // Partial ValueVector lookup -> DictionaryColumn::scan() -> scanOffsets(index=0).
+        auto vecState = std::make_shared<DataChunkState>();
+        ValueVector outVec{LogicalType::STRING(), mm, vecState};
+        vecState->getSelVectorUnsafe().setSelSize(1);
+        EXPECT_THROW(col.scan(state, 0 /*startRow*/, 1 /*numRows*/, &outVec, 0 /*offset*/),
+            StorageException);
+
+        // Partial chunk materialization -> materializeToStringChunkDictionary() -> scanOffsets(0).
+        auto outChunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
+            false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+            true /*hasNullData*/);
+        EXPECT_THROW(col.scan(state, outChunk.get(), 0 /*offsetInChunk*/, 1 /*numValues*/),
+            StorageException);
+    }
+
+    // Control: valid persisted chunk ["hello", "world", "world"] (offsets [0, 5]); partial slice
+    // reading ONLY row 1 (ID 1, nonzero start offset 5) must still succeed on both paths.
+    {
+        auto validChunk = buildPersistedChunk(false /*corruptFirstOffset*/);
+        ChunkState state;
+        state.column = &col;
+        state.segmentStates.resize(1);
+        validChunk->initializeScanState(state.segmentStates[0], &col);
+
+        auto vecState = std::make_shared<DataChunkState>();
+        ValueVector outVec{LogicalType::STRING(), mm, vecState};
+        vecState->getSelVectorUnsafe().setSelSize(1);
+        col.scan(state, 1 /*startRow*/, 1 /*numRows*/, &outVec, 0 /*offset*/);
+        EXPECT_EQ(outVec.getValue<ku_string_t>(0).getAsString(), "world");
+
+        auto outChunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
+            false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+            true /*hasNullData*/);
+        col.scan(state, outChunk.get(), 1 /*offsetInChunk*/, 1 /*numValues*/);
+        EXPECT_EQ(outChunk->cast<StringChunkData>().getValue<std::string>(0), "world");
+    }
 }
 
 } // namespace

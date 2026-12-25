@@ -236,7 +236,7 @@ void DictionaryColumn::scanOffsets(const SegmentState& state,
         offsetColumn->scanSegment(state, index, numValues, (uint8_t*)offsets);
         offsets[numValues] = dataSize;
     }
-    validateOffsets(offsets, numValues + 1, dataSize, false /* requireFirstOffsetZero */);
+    validateOffsets(offsets, numValues + 1, dataSize, index == 0 /* requireFirstOffsetZero */);
 }
 
 void DictionaryColumn::validateOffsets(const string_offset_t* offsets, uint64_t numValues,
