@@ -1,5 +1,7 @@
 #include "storage/predicate/constant_predicate.h"
 
+#include <type_traits>
+
 #include "common/type_utils.h"
 #include "function/comparison/comparison_functions.h"
 #include "storage/compression/compression.h"
@@ -34,6 +36,10 @@ ZoneMapCheckResult checkZoneMapSwitch(const MergedColumnChunkStats& mergedStats,
             }
         } break;
         case ExpressionType::NOT_EQUALS: {
+            // Floating-point extrema omit NaNs, which still satisfy inequality.
+            if constexpr (std::is_floating_point_v<T>) {
+                break;
+            }
             if (Equals::operation<T>(constant, min) && Equals::operation<T>(constant, max)) {
                 return ZoneMapCheckResult::SKIP_SCAN;
             }
@@ -49,11 +55,21 @@ ZoneMapCheckResult checkZoneMapSwitch(const MergedColumnChunkStats& mergedStats,
             }
         } break;
         case ExpressionType::LESS_THAN: {
+            // In comparison_functions.h, LessThan is !GreaterThanEquals, so NaN < C and x < NaN
+            // evaluate to true; floating-point extrema omit NaNs and cannot prune safely.
+            if constexpr (std::is_floating_point_v<T>) {
+                break;
+            }
             if (LessThanEquals::operation<T>(constant, min)) {
                 return ZoneMapCheckResult::SKIP_SCAN;
             }
         } break;
         case ExpressionType::LESS_THAN_EQUALS: {
+            // In comparison_functions.h, LessThanEquals is !GreaterThan, so NaN <= C and x <= NaN
+            // evaluate to true; floating-point extrema omit NaNs and cannot prune safely.
+            if constexpr (std::is_floating_point_v<T>) {
+                break;
+            }
             if (LessThan::operation<T>(constant, min)) {
                 return ZoneMapCheckResult::SKIP_SCAN;
             }

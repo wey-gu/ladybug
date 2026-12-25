@@ -252,6 +252,67 @@ TEST_F(UpstreamStorageBackportsTest, FloatNaNAndNegativeZeroSurviveCheckpoint) {
                 rRows[2].find("NaN") != std::string::npos)
         << "Expected NaN at row 3, got: " << rRows[2];
 
+    execOk("CREATE NODE TABLE AllNaNFloat(k INT64, f FLOAT, PRIMARY KEY(k));");
+    execOk("COPY AllNaNFloat FROM (UNWIND range(1, 2) AS k RETURN k, CAST('nan' AS FLOAT) AS f);");
+    execOk("CHECKPOINT;");
+    reopen();
+
+    // Verify zone-map pruning matches row-level evaluation for both mixed-NaN DOUBLE and all-NaN
+    // FLOAT chunks across all comparison operators. Leave enable_zone_map=true afterward.
+    const std::vector<std::string> allFive = {"1\n", "2\n", "3\n", "4\n", "5\n"};
+    const std::vector<std::string> finiteFour = {"1\n", "2\n", "4\n", "5\n"};
+    const std::vector<std::string> nanOnly = {"3\n"};
+    const std::vector<std::string> allTwo = {"1\n", "2\n"};
+    const std::vector<std::string> emptyRows = {};
+    for (const auto* setting : {"CALL enable_zone_map=false;", "CALL enable_zone_map=true;"}) {
+        execOk(setting);
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d <> 5.0 RETURN t.k ORDER BY t.k;"), nanOnly)
+            << setting;
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d < 5.0 RETURN t.k ORDER BY t.k;"), nanOnly)
+            << setting;
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d <= 4.0 RETURN t.k ORDER BY t.k;"), nanOnly)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:R) WHERE t.d < CAST('nan' AS DOUBLE) RETURN t.k ORDER BY t.k;"),
+            allFive)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:R) WHERE t.d <= CAST('nan' AS DOUBLE) RETURN t.k ORDER BY t.k;"),
+            allFive)
+            << setting;
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d = 5.0 RETURN t.k ORDER BY t.k;"), finiteFour)
+            << setting;
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d > 5.0 RETURN t.k ORDER BY t.k;"), emptyRows)
+            << setting;
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d >= 6.0 RETURN t.k ORDER BY t.k;"), emptyRows)
+            << setting;
+
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE t.f <> CAST(5.0 AS FLOAT) RETURN t.k ORDER BY t.k;"),
+            allTwo)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE t.f < CAST(5.0 AS FLOAT) RETURN t.k ORDER BY t.k;"),
+            allTwo)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE t.f <= CAST(5.0 AS FLOAT) RETURN t.k ORDER BY t.k;"),
+            allTwo)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE t.f = CAST(5.0 AS FLOAT) RETURN t.k ORDER BY t.k;"),
+            emptyRows)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE t.f > CAST(5.0 AS FLOAT) RETURN t.k ORDER BY t.k;"),
+            emptyRows)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE t.f >= CAST(5.0 AS FLOAT) RETURN t.k ORDER BY t.k;"),
+            emptyRows)
+            << setting;
+    }
+
     // Direct metadata test for mixed -0.0 and +0.0 (equal under ==, distinct bitwise).
     const std::vector<double> mixedZero = {-0.0, 0.0, -0.0, 0.0};
     const std::span<const uint8_t> zeroBytes{
