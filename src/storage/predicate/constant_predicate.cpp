@@ -55,11 +55,21 @@ ZoneMapCheckResult checkZoneMapSwitch(const MergedColumnChunkStats& mergedStats,
             }
         } break;
         case ExpressionType::LESS_THAN: {
+            // In comparison_functions.h, LessThan is !GreaterThanEquals, so NaN < C and x < NaN
+            // evaluate to true; floating-point extrema omit NaNs and cannot prune safely.
+            if constexpr (std::is_floating_point_v<T>) {
+                break;
+            }
             if (LessThanEquals::operation<T>(constant, min)) {
                 return ZoneMapCheckResult::SKIP_SCAN;
             }
         } break;
         case ExpressionType::LESS_THAN_EQUALS: {
+            // In comparison_functions.h, LessThanEquals is !GreaterThan, so NaN <= C and x <= NaN
+            // evaluate to true; floating-point extrema omit NaNs and cannot prune safely.
+            if constexpr (std::is_floating_point_v<T>) {
+                break;
+            }
             if (LessThan::operation<T>(constant, min)) {
                 return ZoneMapCheckResult::SKIP_SCAN;
             }
