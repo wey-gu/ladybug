@@ -86,9 +86,12 @@ union StorageValue {
     }
 
     bool gt(const StorageValue& other, common::PhysicalTypeID type) const;
-    // Whether candidate replaces this min (isMin) or max bound in column statistics. Float bounds
-    // leave NaN out unless every value is NaN, as getMinMaxStorageValue does, so a NaN bound yields
-    // to any finite value and never replaces one; zone-map checks rely on this.
+    // Whether candidate replaces this min (isMin) or max bound in column statistics.
+    // A floating-point NaN bound represents unknown/unbounded extrema (for example, legacy
+    // persisted chunks whose min/max folded a leading NaN alongside finite rows), so NaN
+    // uncertainty is preserved across merges and in-place updates in either order until bounds
+    // are recomputed directly from raw values (e.g. on flush). Zone-map checks treat NaN bounds
+    // as ALWAYS_SCAN.
     bool replacedAsBoundBy(const StorageValue& candidate, bool isMin,
         common::PhysicalTypeID type) const;
 

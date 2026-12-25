@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "gtest/gtest.h"
 #include "main/connection.h"
 #include "main/database.h"
+#include "miniz_wrapper.hpp"
 #include "processor/result/flat_tuple.h"
 #include "storage/buffer_manager/buffer_manager.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -1433,8 +1435,8 @@ TEST_F(UpstreamStorageBackportsTest,
 // Backport regression for LadybugDB/ladybug 71ea08da2f (`StorageValue::replacedAsBoundBy`) +
 // NaN-bound zone-map guard in `ColumnConstantPredicate::checkZoneMap`:
 // Incremental NaN -> finite writes (in-memory CREATE, multi-segment merge, and in-place
-// Column::updateStatistics) must replace NaN bounds with finite values, never overwrite finite
-// bounds with NaN, and never let legacy/persisted NaN bounds cause EQUALS to SKIP_SCAN finite rows.
+// Column::updateStatistics) must preserve NaN uncertainty until bounds are recomputed from raw
+// values (e.g., on flush), and NaN bounds must cause zone-map predicates to return ALWAYS_SCAN.
 TEST_F(UpstreamStorageBackportsTest, IncrementalNaNToFiniteWritesPreserveZoneMapBoundsAndEquality) {
     // 1. End-to-end separate CREATE of NaN then finite 5.0 (uncheckpointed + checkpointed/reopened)
     //    for both DOUBLE and FLOAT, checking enable_zone_map=false vs enable_zone_map=true parity.
@@ -1483,42 +1485,66 @@ TEST_F(UpstreamStorageBackportsTest, IncrementalNaNToFiniteWritesPreserveZoneMap
             << "checkpointed-all-NaN-then-finite enable_zone_map=" << setting;
     }
 
-    // 3. Unit check for ColumnChunkStats::update (both overloads) and MergedColumnChunkStats::merge.
+    // 3. Unit check for ColumnChunkStats::update (both overloads) and MergedColumnChunkStats::merge:
+    //    NaN bounds stay sticky across merges in either order so legacy NaN bounds cannot be erased
+    //    into false finite intervals.
     for (const auto physType : {PhysicalTypeID::DOUBLE, PhysicalTypeID::FLOAT}) {
         const auto nanVal = physType == PhysicalTypeID::DOUBLE ?
                                 StorageValue(std::numeric_limits<double>::quiet_NaN()) :
                                 StorageValue(std::numeric_limits<float>::quiet_NaN());
         const auto val5 = physType == PhysicalTypeID::DOUBLE ? StorageValue(5.0) :
                                                                StorageValue(5.0f);
-        const auto val2 = physType == PhysicalTypeID::DOUBLE ? StorageValue(2.0) :
-                                                               StorageValue(2.0f);
-        const auto val9 = physType == PhysicalTypeID::DOUBLE ? StorageValue(9.0) :
-                                                               StorageValue(9.0f);
+        const auto val10 = physType == PhysicalTypeID::DOUBLE ? StorageValue(10.0) :
+                                                                StorageValue(10.0f);
+        const auto eq5 = physType == PhysicalTypeID::DOUBLE ?
+                             ColumnConstantPredicate{"d", ExpressionType::EQUALS, Value(5.0)} :
+                             ColumnConstantPredicate{"f", ExpressionType::EQUALS, Value(5.0f)};
 
-        ColumnChunkStats stats;
-        stats.update(nanVal, physType);
-        ASSERT_TRUE(stats.min.has_value() && stats.max.has_value());
-        EXPECT_TRUE(std::isnan(stats.min->get<double>()));
-        stats.update(val5, physType);
-        EXPECT_EQ(stats.min->get<double>(), 5.0);
-        EXPECT_EQ(stats.max->get<double>(), 5.0);
-        stats.update(nanVal, physType);
-        EXPECT_EQ(stats.min->get<double>(), 5.0);
-        EXPECT_EQ(stats.max->get<double>(), 5.0);
+        // Single-value update: NaN -> finite and finite -> NaN both preserve NaN uncertainty.
+        ColumnChunkStats statsA;
+        statsA.update(nanVal, physType);
+        statsA.update(val10, physType);
+        ASSERT_TRUE(statsA.min.has_value() && statsA.max.has_value());
+        EXPECT_TRUE(std::isnan(statsA.min->get<double>()));
+        EXPECT_TRUE(std::isnan(statsA.max->get<double>()));
+        EXPECT_EQ(eq5.checkZoneMap(MergedColumnChunkStats{statsA, true, false}),
+            ZoneMapCheckResult::ALWAYS_SCAN);
 
-        MergedColumnChunkStats nanSeg{ColumnChunkStats{.max = nanVal, .min = nanVal}, true, false};
-        MergedColumnChunkStats finiteSeg{ColumnChunkStats{.max = val9, .min = val2}, true, false};
-        nanSeg.merge(finiteSeg, physType);
-        EXPECT_EQ(nanSeg.stats.min->get<double>(), 2.0);
-        EXPECT_EQ(nanSeg.stats.max->get<double>(), 9.0);
-        MergedColumnChunkStats anotherNan{ColumnChunkStats{.max = nanVal, .min = nanVal}, true,
-            false};
-        nanSeg.merge(anotherNan, physType);
-        EXPECT_EQ(nanSeg.stats.min->get<double>(), 2.0);
-        EXPECT_EQ(nanSeg.stats.max->get<double>(), 9.0);
+        ColumnChunkStats statsB;
+        statsB.update(val10, physType);
+        statsB.update(nanVal, physType);
+        ASSERT_TRUE(statsB.min.has_value() && statsB.max.has_value());
+        EXPECT_TRUE(std::isnan(statsB.min->get<double>()));
+        EXPECT_TRUE(std::isnan(statsB.max->get<double>()));
+        EXPECT_EQ(eq5.checkZoneMap(MergedColumnChunkStats{statsB, true, false}),
+            ZoneMapCheckResult::ALWAYS_SCAN);
+
+        // Segment merge: both (legacy [NaN, NaN] then [10, 10]) and ([10, 10] then legacy [NaN, NaN])
+        // as well as one-sided legacy [NaN, 5] + [10, 10] must keep NaN and ALWAYS_SCAN for = 5.
+        for (const auto& legacyPair : std::array<std::pair<StorageValue, StorageValue>, 3>{
+                 {{nanVal, nanVal}, {nanVal, val5}, {val5, nanVal}}}) {
+            MergedColumnChunkStats legacyFirst{
+                ColumnChunkStats{.max = legacyPair.second, .min = legacyPair.first}, true, false};
+            MergedColumnChunkStats finiteSeg{ColumnChunkStats{.max = val10, .min = val10}, true,
+                false};
+            legacyFirst.merge(finiteSeg, physType);
+            EXPECT_TRUE(std::isnan(legacyFirst.stats.min->get<double>()) ||
+                        std::isnan(legacyFirst.stats.max->get<double>()));
+            EXPECT_EQ(eq5.checkZoneMap(legacyFirst), ZoneMapCheckResult::ALWAYS_SCAN);
+
+            MergedColumnChunkStats finiteFirst{ColumnChunkStats{.max = val10, .min = val10}, true,
+                false};
+            MergedColumnChunkStats legacySeg{
+                ColumnChunkStats{.max = legacyPair.second, .min = legacyPair.first}, true, false};
+            finiteFirst.merge(legacySeg, physType);
+            EXPECT_TRUE(std::isnan(finiteFirst.stats.min->get<double>()) ||
+                        std::isnan(finiteFirst.stats.max->get<double>()));
+            EXPECT_EQ(eq5.checkZoneMap(finiteFirst), ZoneMapCheckResult::ALWAYS_SCAN);
+        }
     }
 
-    // 4. Unit check for Column::updateStatistics on an UNCOMPRESSED all-NaN metadata entry.
+    // 4. Unit check for Column::updateStatistics on an UNCOMPRESSED legacy metadata entry:
+    //    in-place updates with [10, 10] must preserve NaN uncertainty instead of narrowing to [10, 10].
     {
         struct TestStatsColumn final : Column {
             using Column::Column;
@@ -1530,29 +1556,236 @@ TEST_F(UpstreamStorageBackportsTest, IncrementalNaNToFiniteWritesPreserveZoneMap
             &sm->getShadowFile(), false /*enableCompression*/, false /*requireNullColumn*/};
         const StorageValue nanVal(std::numeric_limits<double>::quiet_NaN());
         const StorageValue val5(5.0);
-        ColumnChunkMetadata meta(0 /*pageIdx*/, 1 /*numPages*/, 1 /*numValues*/,
+        const StorageValue val10(10.0);
+        ColumnConstantPredicate eq5{"d", ExpressionType::EQUALS, Value(5.0)};
+
+        ColumnChunkMetadata metaBothNan(0 /*pageIdx*/, 1 /*numPages*/, 3 /*numValues*/,
             CompressionMetadata(nanVal, nanVal, CompressionType::UNCOMPRESSED));
-        doubleCol.updateStatistics(meta, 1, val5, val5);
-        EXPECT_EQ(meta.compMeta.min.get<double>(), 5.0);
-        EXPECT_EQ(meta.compMeta.max.get<double>(), 5.0);
-        doubleCol.updateStatistics(meta, 2, nanVal, nanVal);
-        EXPECT_EQ(meta.compMeta.min.get<double>(), 5.0);
-        EXPECT_EQ(meta.compMeta.max.get<double>(), 5.0);
+        doubleCol.updateStatistics(metaBothNan, 3, val10, val10);
+        EXPECT_TRUE(std::isnan(metaBothNan.compMeta.min.get<double>()));
+        EXPECT_TRUE(std::isnan(metaBothNan.compMeta.max.get<double>()));
+        EXPECT_EQ(eq5.checkZoneMap(MergedColumnChunkStats{
+                      ColumnChunkStats{.max = metaBothNan.compMeta.max,
+                          .min = metaBothNan.compMeta.min},
+                      true, false}),
+            ZoneMapCheckResult::ALWAYS_SCAN);
+
+        ColumnChunkMetadata metaMinNan(0 /*pageIdx*/, 1 /*numPages*/, 3 /*numValues*/,
+            CompressionMetadata(nanVal, val5, CompressionType::UNCOMPRESSED));
+        doubleCol.updateStatistics(metaMinNan, 3, val10, val10);
+        EXPECT_TRUE(std::isnan(metaMinNan.compMeta.min.get<double>()));
+        EXPECT_EQ(metaMinNan.compMeta.max.get<double>(), 10.0);
+        EXPECT_EQ(eq5.checkZoneMap(MergedColumnChunkStats{
+                      ColumnChunkStats{.max = metaMinNan.compMeta.max,
+                          .min = metaMinNan.compMeta.min},
+                      true, false}),
+            ZoneMapCheckResult::ALWAYS_SCAN);
     }
 
-    // 5. Unit check for ColumnConstantPredicate::checkZoneMap with legacy persisted NaN bounds:
-    //    EQUALS must return ALWAYS_SCAN (never SKIP_SCAN) when min or max is NaN.
+    // 5. Real ColumnChunkData (in-memory + on-disk) and multi-segment ColumnChunk stats merges,
+    //    plus verification that flushing from raw values recomputes tight finite bounds [5, 10].
     {
-        const StorageValue nanD(std::numeric_limits<double>::quiet_NaN());
-        MergedColumnChunkStats legacyNanD{ColumnChunkStats{nanD, nanD}, true, false};
-        ColumnConstantPredicate eqD{"d", ExpressionType::EQUALS, Value(5.0)};
-        EXPECT_EQ(eqD.checkZoneMap(legacyNanD), ZoneMapCheckResult::ALWAYS_SCAN);
+        auto* mm = database->getMemoryManager();
+        auto* sm = database->getStorageManager();
+        PageManager pageManager{sm->getDataFH()};
+        for (const auto physType : {PhysicalTypeID::DOUBLE, PhysicalTypeID::FLOAT}) {
+            const auto logicalType =
+                physType == PhysicalTypeID::DOUBLE ? LogicalType::DOUBLE() : LogicalType::FLOAT();
+            const auto nanVal = physType == PhysicalTypeID::DOUBLE ?
+                                    StorageValue(std::numeric_limits<double>::quiet_NaN()) :
+                                    StorageValue(std::numeric_limits<float>::quiet_NaN());
+            const auto val10 = physType == PhysicalTypeID::DOUBLE ? StorageValue(10.0) :
+                                                                    StorageValue(10.0f);
+            const auto eq5 = physType == PhysicalTypeID::DOUBLE ?
+                                 ColumnConstantPredicate{"d", ExpressionType::EQUALS, Value(5.0)} :
+                                 ColumnConstantPredicate{"f", ExpressionType::EQUALS, Value(5.0f)};
 
-        const StorageValue nanF(std::numeric_limits<float>::quiet_NaN());
-        MergedColumnChunkStats legacyNanF{ColumnChunkStats{nanF, nanF}, true, false};
-        ColumnConstantPredicate eqF{"f", ExpressionType::EQUALS, Value(5.0f)};
-        EXPECT_EQ(eqF.checkZoneMap(legacyNanF), ZoneMapCheckResult::ALWAYS_SCAN);
+            // 5a. ColumnChunkData::getMergedColumnChunkStats() combining on-disk {NaN, NaN} with
+            //     in-memory [10.0] on the same chunk.
+            ColumnChunkMetadata legacyDiskMeta(0 /*pageIdx*/, 1 /*numPages*/, 3 /*numValues*/,
+                CompressionMetadata(nanVal, nanVal, CompressionType::UNCOMPRESSED));
+            ColumnChunkMetadata finiteDiskMeta(0 /*pageIdx*/, 1 /*numPages*/, 1 /*numValues*/,
+                CompressionMetadata(val10, val10, CompressionType::UNCOMPRESSED));
+            {
+                struct HybridColumnChunkData final : ColumnChunkData {
+                    HybridColumnChunkData(MemoryManager& mm, LogicalType type,
+                        const ColumnChunkMetadata& meta, StorageValue inMemBound,
+                        PhysicalTypeID physType)
+                        : ColumnChunkData(mm, std::move(type), false /*enableCompression*/, meta,
+                              false /*hasNullData*/, false /*initializeToZero*/) {
+                        inMemoryStats.update(inMemBound, physType);
+                    }
+                };
+                HybridColumnChunkData hybridDiskLegacy(*mm, logicalType.copy(), legacyDiskMeta,
+                    val10, physType);
+                const auto mergedA = hybridDiskLegacy.getMergedColumnChunkStats();
+                EXPECT_TRUE(std::isnan(mergedA.stats.min->get<double>()) &&
+                            std::isnan(mergedA.stats.max->get<double>()));
+                EXPECT_EQ(eq5.checkZoneMap(mergedA), ZoneMapCheckResult::ALWAYS_SCAN);
+
+                HybridColumnChunkData hybridMemNaN(*mm, logicalType.copy(), finiteDiskMeta, nanVal,
+                    physType);
+                const auto mergedB = hybridMemNaN.getMergedColumnChunkStats();
+                EXPECT_TRUE(std::isnan(mergedB.stats.min->get<double>()) &&
+                            std::isnan(mergedB.stats.max->get<double>()));
+                EXPECT_EQ(eq5.checkZoneMap(mergedB), ZoneMapCheckResult::ALWAYS_SCAN);
+            }
+
+            auto makeLegacyOnDisk = [&]() {
+                return ColumnChunkFactory::createColumnChunkData(*mm, logicalType.copy(),
+                    false /*enableCompression*/, legacyDiskMeta, false /*hasNullData*/,
+                    false /*initializeToZero*/);
+            };
+            auto makeFiniteOnDisk = [&]() {
+                return ColumnChunkFactory::createColumnChunkData(*mm, logicalType.copy(),
+                    false /*enableCompression*/, finiteDiskMeta, false /*hasNullData*/,
+                    false /*initializeToZero*/);
+            };
+
+            // 5b. ColumnChunk::getMergedColumnChunkStats() in both segment orders.
+            {
+                std::vector<std::unique_ptr<ColumnChunkData>> segsLegacyFirst;
+                segsLegacyFirst.push_back(makeLegacyOnDisk());
+                segsLegacyFirst.push_back(makeFiniteOnDisk());
+                ColumnChunk ccLegacyFirst(false, std::move(segsLegacyFirst));
+                const auto merged = ccLegacyFirst.getMergedColumnChunkStats();
+                EXPECT_TRUE(std::isnan(merged.stats.min->get<double>()) ||
+                            std::isnan(merged.stats.max->get<double>()));
+                EXPECT_EQ(eq5.checkZoneMap(merged), ZoneMapCheckResult::ALWAYS_SCAN);
+            }
+            {
+                std::vector<std::unique_ptr<ColumnChunkData>> segsFiniteFirst;
+                segsFiniteFirst.push_back(makeFiniteOnDisk());
+                segsFiniteFirst.push_back(makeLegacyOnDisk());
+                ColumnChunk ccFiniteFirst(false, std::move(segsFiniteFirst));
+                const auto merged = ccFiniteFirst.getMergedColumnChunkStats();
+                EXPECT_TRUE(std::isnan(merged.stats.min->get<double>()) ||
+                            std::isnan(merged.stats.max->get<double>()));
+                EXPECT_EQ(eq5.checkZoneMap(merged), ZoneMapCheckResult::ALWAYS_SCAN);
+            }
+
+            // 5c. Flushing a chunk with [NaN, 5.0, NULL, 10.0] recomputes exact finite bounds [5, 10].
+            auto chunkToFlush = ColumnChunkFactory::createColumnChunkData(*mm, logicalType.copy(),
+                true /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+                true /*hasNullData*/);
+            if (physType == PhysicalTypeID::DOUBLE) {
+                chunkToFlush->setValue<double>(std::numeric_limits<double>::quiet_NaN(), 0);
+                chunkToFlush->setValue<double>(5.0, 1);
+                chunkToFlush->getNullData()->setNull(2, true);
+                chunkToFlush->setValue<double>(10.0, 3);
+            } else {
+                chunkToFlush->setValue<float>(std::numeric_limits<float>::quiet_NaN(), 0);
+                chunkToFlush->setValue<float>(5.0f, 1);
+                chunkToFlush->getNullData()->setNull(2, true);
+                chunkToFlush->setValue<float>(10.0f, 3);
+            }
+            chunkToFlush->setNumValues(4);
+            chunkToFlush->getNullData()->setNumValues(4);
+            chunkToFlush->flush(pageManager);
+            const auto& flushedCompMeta = chunkToFlush->getMetadata().compMeta;
+            EXPECT_EQ(flushedCompMeta.min.get<double>(), 5.0);
+            EXPECT_EQ(flushedCompMeta.max.get<double>(), 10.0);
+            EXPECT_EQ(eq5.checkZoneMap(chunkToFlush->getMergedColumnChunkStats()),
+                ZoneMapCheckResult::ALWAYS_SCAN);
+        }
     }
+}
+
+// Cross-version regression test using a real database written by the pre-fix base engine
+// (`c0262a9469`) with default compression enabled. That writer persisted table `LegacyNan`
+// containing rows [(1, NaN, NaN), (2, 5.0, 5.0f), (3, 2.0, 2.0f), (4, NULL, NULL)] with
+// UNCOMPRESSED metadata bounds [min=NaN, max=5.0] for both DOUBLE and FLOAT columns.
+// Opening that database with the candidate, appending (5, 10.0, 10.0f), and querying = 5.0 / = 2.0
+// must return exact keys with zone maps disabled and enabled, both before and after
+// CHECKPOINT + reopen.
+TEST_F(UpstreamStorageBackportsTest, LegacyWriterMixedNaNDatabaseSurvivesAppendAndCheckpoint) {
+    const auto fixtureGzPath =
+        std::filesystem::path(LBUG_STORAGE_TESTDATA_DIR) / "legacy_nan_mixed_c0262a9469.lbug.gz";
+    ASSERT_TRUE(std::filesystem::exists(fixtureGzPath))
+        << "Missing legacy fixture: " << fixtureGzPath;
+
+    std::ifstream in(fixtureGzPath, std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(in.is_open());
+    const auto gzSize = static_cast<size_t>(in.tellg());
+    ASSERT_GT(gzSize, MiniZStream::GZIP_HEADER_MINSIZE + MiniZStream::GZIP_FOOTER_SIZE);
+    in.seekg(0, std::ios::beg);
+    std::vector<char> gzBytes(gzSize);
+    ASSERT_TRUE(in.read(gzBytes.data(), static_cast<std::streamsize>(gzSize)).good());
+
+    uint32_t rawSize = 0;
+    std::memcpy(&rawSize, gzBytes.data() + gzSize - 4, sizeof(rawSize));
+    ASSERT_GT(rawSize, 0u);
+    std::vector<char> rawBytes(rawSize);
+    MiniZStream stream;
+    stream.Decompress(gzBytes.data(), gzBytes.size(), rawBytes.data(), rawBytes.size());
+
+    conn.reset();
+    database.reset();
+    databasePath = (testDirectory / "legacy_nan_mixed_c0262a9469.lbug").string();
+    {
+        std::ofstream out(databasePath, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        ASSERT_TRUE(out.write(rawBytes.data(), static_cast<std::streamsize>(rawBytes.size())).good());
+    }
+
+    reopen();
+
+    auto assertLegacyRows = [&](const std::string& phase, bool hasAppended10) {
+        const auto expectedNeq5 = hasAppended10 ?
+                                      std::vector<std::string>{"1\n", "3\n", "5\n"} :
+                                      std::vector<std::string>{"1\n", "3\n"};
+        for (const auto* setting : {"false", "true"}) {
+            execOk(std::string("CALL enable_zone_map=") + setting + ";");
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.d = 5.0 RETURN t.k ORDER BY t.k;"),
+                (std::vector<std::string>{"2\n"}))
+                << phase << " DOUBLE = 5.0 enable_zone_map=" << setting;
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.d = 2.0 RETURN t.k ORDER BY t.k;"),
+                (std::vector<std::string>{"3\n"}))
+                << phase << " DOUBLE = 2.0 enable_zone_map=" << setting;
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.d <> 5.0 RETURN t.k ORDER BY t.k;"),
+                expectedNeq5)
+                << phase << " DOUBLE <> 5.0 enable_zone_map=" << setting;
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.d IS NULL RETURN t.k ORDER BY t.k;"),
+                (std::vector<std::string>{"4\n"}))
+                << phase << " DOUBLE IS NULL enable_zone_map=" << setting;
+
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.f = CAST(5.0 AS FLOAT) "
+                                "RETURN t.k ORDER BY t.k;"),
+                (std::vector<std::string>{"2\n"}))
+                << phase << " FLOAT = 5.0 enable_zone_map=" << setting;
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.f = CAST(2.0 AS FLOAT) "
+                                "RETURN t.k ORDER BY t.k;"),
+                (std::vector<std::string>{"3\n"}))
+                << phase << " FLOAT = 2.0 enable_zone_map=" << setting;
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.f <> CAST(5.0 AS FLOAT) "
+                                "RETURN t.k ORDER BY t.k;"),
+                expectedNeq5)
+                << phase << " FLOAT <> 5.0 enable_zone_map=" << setting;
+            EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.f IS NULL RETURN t.k ORDER BY t.k;"),
+                (std::vector<std::string>{"4\n"}))
+                << phase << " FLOAT IS NULL enable_zone_map=" << setting;
+
+            if (hasAppended10) {
+                EXPECT_EQ(
+                    queryRows("MATCH (t:LegacyNan) WHERE t.d = 10.0 RETURN t.k ORDER BY t.k;"),
+                    (std::vector<std::string>{"5\n"}))
+                    << phase << " DOUBLE = 10.0 enable_zone_map=" << setting;
+                EXPECT_EQ(queryRows("MATCH (t:LegacyNan) WHERE t.f = CAST(10.0 AS FLOAT) "
+                                    "RETURN t.k ORDER BY t.k;"),
+                    (std::vector<std::string>{"5\n"}))
+                    << phase << " FLOAT = 10.0 enable_zone_map=" << setting;
+            }
+        }
+    };
+
+    assertLegacyRows("legacy-opened-before-append", false);
+
+    execOk("CREATE (:LegacyNan {k: 5, d: 10.0, f: CAST(10.0 AS FLOAT)});");
+    assertLegacyRows("after-append-before-checkpoint", true);
+
+    execOk("CHECKPOINT;");
+    reopen();
+    assertLegacyRows("after-checkpoint-reopen", true);
 }
 
 } // namespace

@@ -1202,7 +1202,7 @@ bool StorageValue::replacedAsBoundBy(const StorageValue& candidate, bool isMin,
         const auto boundIsNaN = std::isnan(floatVal);
         const auto candidateIsNaN = std::isnan(candidate.floatVal);
         if (boundIsNaN || candidateIsNaN) {
-            return boundIsNaN && !candidateIsNaN;
+            return !boundIsNaN && candidateIsNaN;
         }
     }
     return isMin ? gt(candidate, type) : candidate.gt(*this, type);
