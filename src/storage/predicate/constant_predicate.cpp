@@ -1,5 +1,6 @@
 #include "storage/predicate/constant_predicate.h"
 
+#include <cmath>
 #include <type_traits>
 
 #include "common/type_utils.h"
@@ -29,6 +30,12 @@ ZoneMapCheckResult checkZoneMapSwitch(const MergedColumnChunkStats& mergedStats,
         auto max = mergedStats.stats.max->get<T>();
         auto min = mergedStats.stats.min->get<T>();
         auto constant = value.getValue<T>();
+        if constexpr (std::is_floating_point_v<T>) {
+            // Legacy/corrupt or all-NaN stats with a NaN bound cannot safely prune finite matches.
+            if (std::isnan(min) || std::isnan(max)) {
+                return ZoneMapCheckResult::ALWAYS_SCAN;
+            }
+        }
         switch (expressionType) {
         case ExpressionType::EQUALS: {
             if (!inRange<T>(min, max, constant)) {
