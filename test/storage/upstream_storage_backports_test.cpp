@@ -266,6 +266,18 @@ TEST_F(UpstreamStorageBackportsTest, FloatNaNAndNegativeZeroSurviveCheckpoint) {
     const std::vector<std::string> emptyRows = {};
     for (const auto* setting : {"CALL enable_zone_map=false;", "CALL enable_zone_map=true;"}) {
         execOk(setting);
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE 5.0 < t.d RETURN t.k ORDER BY t.k;"), nanOnly)
+            << setting;
+        EXPECT_EQ(queryRows("MATCH (t:R) WHERE 6.0 <= t.d RETURN t.k ORDER BY t.k;"), nanOnly)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE CAST(5.0 AS FLOAT) < t.f RETURN t.k ORDER BY t.k;"),
+            allTwo)
+            << setting;
+        EXPECT_EQ(
+            queryRows("MATCH (t:AllNaNFloat) WHERE CAST(5.0 AS FLOAT) <= t.f RETURN t.k ORDER BY t.k;"),
+            allTwo)
+            << setting;
         EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d <> 5.0 RETURN t.k ORDER BY t.k;"), nanOnly)
             << setting;
         EXPECT_EQ(queryRows("MATCH (t:R) WHERE t.d < 5.0 RETURN t.k ORDER BY t.k;"), nanOnly)
