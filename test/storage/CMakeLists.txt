@@ -19,7 +19,11 @@ gtest_discover_tests(input_validation_test DISCOVERY_TIMEOUT 600 DISCOVERY_MODE 
 
 add_executable(upstream_storage_backports_test upstream_storage_backports_test.cpp)
 target_link_libraries(upstream_storage_backports_test PRIVATE GTEST_LIB lbug)
-target_include_directories(upstream_storage_backports_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party/alp/include)
+target_include_directories(upstream_storage_backports_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/alp/include
+    ${PROJECT_SOURCE_DIR}/third_party/miniz)
+target_compile_definitions(upstream_storage_backports_test PRIVATE
+    LBUG_STORAGE_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
 gtest_discover_tests(upstream_storage_backports_test DISCOVERY_TIMEOUT 600 DISCOVERY_MODE PRE_TEST)
 
 add_executable(bm_malloc_page_state_test bm_malloc_page_state_test.cpp)
