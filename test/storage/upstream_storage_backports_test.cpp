@@ -1,5 +1,6 @@
 // Regression tests for high-risk upstream LadybugDB/ladybug storage bugfixes backported to
 // rust_Port (storage version 39, format-preserving).
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -41,6 +42,8 @@
 #include "storage/table/column_chunk_data.h"
 #include "storage/table/column_chunk_metadata.h"
 #include "storage/table/dictionary_chunk.h"
+#include "storage/table/string_chunk_data.h"
+#include "storage/table/string_column.h"
 
 using namespace lbug::common;
 using namespace lbug::storage;
@@ -796,6 +799,142 @@ TEST_F(UpstreamStorageBackportsTest, OptimisticReadThrowingCallbackDoesNotBlockR
     EXPECT_EQ(fh->getPageState(pageIdx)->getReaderCount(), 0u);
 #endif
     EXPECT_FALSE(failed.load(std::memory_order_acquire)) << failure;
+}
+
+// Follow-up P1 regression for PageState::resetToEvicted():
+// Evicting a dirty page without flushing (e.g. removePageFromFrame(..., shouldFlush=false)) must
+// clear DIRTY_MASK; otherwise flushAllDirtyPagesInFrames() writes the released frame (zeroes on
+// mmap, decommitted/null on Windows/BM_MALLOC) over valid disk data.
+TEST_F(UpstreamStorageBackportsTest, EvictedDirtyPageNotFlushedOverDiskData) {
+    auto* sm = database->getStorageManager();
+    auto* fh = sm->getDataFH();
+    auto* pm = fh->getPageManager();
+
+    const auto pageIdx = pm->allocatePage();
+    std::array<uint8_t, LBUG_PAGE_SIZE> onDisk{};
+    onDisk.fill(0xAB);
+    fh->writePageToFile(onDisk.data(), pageIdx);
+
+    auto* frame = fh->pinPage(pageIdx, PageReadPolicy::READ_PAGE);
+    ASSERT_NE(frame, nullptr);
+    const auto versionBeforeDirty =
+        PageState::getVersion(fh->getPageState(pageIdx)->getStateAndVersion());
+    std::memset(frame, 0xCD, LBUG_PAGE_SIZE);
+    fh->setLockedPageDirty(pageIdx);
+    ASSERT_TRUE(fh->getPageState(pageIdx)->isDirty());
+    fh->unpinPage(pageIdx);
+
+    // Evict without flushing (mirrors ShadowFile::clear / FreeSpaceManager::evictPages).
+    fh->removePageFromFrameIfNecessary(pageIdx);
+    const auto afterEvict = fh->getPageState(pageIdx)->getStateAndVersion();
+    EXPECT_EQ(PageState::getState(afterEvict), PageState::EVICTED);
+    EXPECT_FALSE(fh->getPageState(pageIdx)->isDirty());
+    EXPECT_EQ(PageState::getVersion(afterEvict), versionBeforeDirty + 2);
+
+    // A subsequent flushAllDirtyPagesInFrames() must not overwrite the on-disk page.
+    fh->flushAllDirtyPagesInFrames();
+
+    std::array<uint8_t, LBUG_PAGE_SIZE> readBack{};
+    fh->readPageFromDisk(readBack.data(), pageIdx);
+    EXPECT_EQ(readBack, onDisk);
+}
+
+// Follow-up P2 regression for DictionaryColumn::scan / materializeToStringChunkDictionary:
+// Corrupt dictionary indices (including {0, UINT32_MAX} which wraps uint32_t span arithmetic to 0,
+// and large out-of-range indices) must throw StorageException before allocating the offsets buffer
+// or indexing out of bounds.
+TEST_F(UpstreamStorageBackportsTest, DictionaryColumnRejectsOutOfRangeAndWraparoundIndices) {
+    auto* mm = database->getMemoryManager();
+    auto* sm = database->getStorageManager();
+    PageManager pageManager{sm->getDataFH()};
+    StringColumn col{"corrupt_dict", LogicalType::STRING(), sm->getDataFH(), mm,
+        &sm->getShadowFile(), false /*enableCompression*/};
+
+    auto buildCorruptChunk = [&](DictionaryChunk::string_index_t badIndex) {
+        auto chunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
+            false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+            true /*hasNullData*/);
+        auto chunkState = std::make_shared<DataChunkState>();
+        ValueVector vec{LogicalType::STRING(), mm, chunkState};
+        chunkState->getSelVectorUnsafe().setSelSize(3);
+        StringVector::addString(&vec, 0, "alpha");
+        StringVector::addString(&vec, 1, "beta");
+        StringVector::addString(&vec, 2, "gamma");
+        chunk->append(&vec, chunkState->getSelVector());
+        auto& strChunk = chunk->cast<StringChunkData>();
+        strChunk.getIndexColumnChunk()->setValue<DictionaryChunk::string_index_t>(badIndex, 1);
+        chunk->flush(pageManager);
+        return chunk;
+    };
+
+    const std::array<DictionaryChunk::string_index_t, 2> badIndices = {
+        std::numeric_limits<DictionaryChunk::string_index_t>::max(),
+        1000000000u,
+    };
+
+    for (const auto badIndex : badIndices) {
+        auto chunk = buildCorruptChunk(badIndex);
+        ChunkState state;
+        state.column = &col;
+        state.segmentStates.resize(1);
+        chunk->initializeScanState(state.segmentStates[0], &col);
+
+        // Path 1: ValueVector scan -> DictionaryColumn::scan().
+        auto vecState = std::make_shared<DataChunkState>();
+        ValueVector outVec{LogicalType::STRING(), mm, vecState};
+        vecState->getSelVectorUnsafe().setSelSize(2);
+        EXPECT_THROW(col.scan(state, 0 /*startRow*/, 2 /*numRows*/, &outVec, 0 /*offset*/),
+            StorageException)
+            << "DictionaryColumn::scan did not reject corrupt index " << badIndex;
+
+        // Path 2: Partial chunk scan -> DictionaryColumn::materializeToStringChunkDictionary().
+        auto outChunk = ColumnChunkFactory::createColumnChunkData(*mm, LogicalType::STRING(),
+            false /*enableCompression*/, 4 /*capacity*/, ResidencyState::IN_MEMORY,
+            true /*hasNullData*/);
+        EXPECT_THROW(col.scan(state, outChunk.get(), 0 /*offsetInChunk*/, 2 /*numValues*/),
+            StorageException)
+            << "materializeToStringChunkDictionary did not reject corrupt index " << badIndex;
+    }
+}
+
+// Backport regression for LadybugDB/ladybug 3ff275a1a3:
+// ChunkedNodeGroup::rollbackInsert must truncate column chunks (not just reset numRows) so
+// subsequent inserts after a failed or rolled-back COPY do not observe mismatched chunk lengths.
+TEST_F(UpstreamStorageBackportsTest, CopyNodeRollbackWithExistingRowsPreservesColumnLengths) {
+    execOk("CREATE NODE TABLE P(id INT64, v INT64, PRIMARY KEY (id));");
+    execOk("CREATE (:P {id: 0, v: 0});");
+    execOk("CREATE (:P {id: 1, v: 1});");
+
+    auto dupRes = conn->query("COPY P FROM (UNWIND [100, 101, 0] AS i RETURN i, i * 10);");
+    EXPECT_FALSE(dupRes->isSuccess());
+    EXPECT_EQ(queryRows("MATCH (p:P) RETURN p.id, p.v ORDER BY p.id;"),
+        (std::vector<std::string>{"0|0\n", "1|1\n"}));
+
+    execOk("CREATE (:P {id: 7, v: 70});");
+    EXPECT_EQ(queryRows("MATCH (p:P) RETURN p.id, p.v ORDER BY p.id;"),
+        (std::vector<std::string>{"0|0\n", "1|1\n", "7|70\n"}));
+    EXPECT_EQ(queryRows("MATCH (p:P {id: 7}) RETURN p.id, p.v;"),
+        (std::vector<std::string>{"7|70\n"}));
+    execOk("CHECKPOINT;");
+    reopen();
+    EXPECT_EQ(queryRows("MATCH (p:P) RETURN p.id, p.v ORDER BY p.id;"),
+        (std::vector<std::string>{"0|0\n", "1|1\n", "7|70\n"}));
+
+    execOk("CREATE NODE TABLE Q(id INT64, name STRING, PRIMARY KEY (id));");
+    execOk("CREATE (:Q {id: 1, name: 'alice'});");
+    execOk("CREATE (:Q {id: 2, name: 'bob'});");
+    execOk("BEGIN TRANSACTION;");
+    execOk("COPY Q FROM (UNWIND [10, 11] AS i RETURN i, 'temp');");
+    execOk("ROLLBACK;");
+    EXPECT_EQ(queryRows("MATCH (q:Q) RETURN q.id, q.name ORDER BY q.id;"),
+        (std::vector<std::string>{"1|alice\n", "2|bob\n"}));
+    execOk("CREATE (:Q {id: 3, name: 'charlie'});");
+    EXPECT_EQ(queryRows("MATCH (q:Q {id: 3}) RETURN q.id, q.name;"),
+        (std::vector<std::string>{"3|charlie\n"}));
+    execOk("CHECKPOINT;");
+    reopen();
+    EXPECT_EQ(queryRows("MATCH (q:Q) RETURN q.id, q.name ORDER BY q.id;"),
+        (std::vector<std::string>{"1|alice\n", "2|bob\n", "3|charlie\n"}));
 }
 
 } // namespace

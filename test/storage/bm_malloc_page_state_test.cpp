@@ -228,4 +228,20 @@ TEST(BmMallocPageStateTest, RemoverWaitsForRegisteredReaderGuardBeforeFreeingPag
     EXPECT_EQ(state.getState(), PageState::EVICTED);
 }
 
+TEST(BmMallocPageStateTest, ResetToEvictedClearsDirtyBit) {
+    PageState state;
+    ASSERT_TRUE(state.tryLock(state.getStateAndVersion()));
+    ASSERT_NE(state.allocatePage(64), nullptr);
+    const auto versionBeforeDirty = PageState::getVersion(state.getStateAndVersion());
+    state.setDirty();
+    ASSERT_TRUE(state.isDirty());
+
+    state.resetToEvicted();
+    const auto afterEvict = state.getStateAndVersion();
+    EXPECT_EQ(PageState::getState(afterEvict), PageState::EVICTED);
+    EXPECT_FALSE(state.isDirty());
+    EXPECT_EQ(state.getPage(), nullptr);
+    EXPECT_EQ(PageState::getVersion(afterEvict), versionBeforeDirty + 1);
+}
+
 } // namespace

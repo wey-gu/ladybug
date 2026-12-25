@@ -96,7 +96,11 @@ public:
         // observe EVICTED and allocate a replacement page before page.reset() runs.
         page.reset();
 #endif
-        stateAndVersion.store(updateStateAndIncrementVersion(stateAndVersion.load(), EVICTED),
+        // Clear DIRTY_MASK before publishing EVICTED so an evicted page whose frame was released
+        // without flushing (e.g. removePageFromFrame(..., shouldFlush=false)) is never flushed by
+        // flushAllDirtyPagesInFrames() and never leaks DIRTY_MASK into getVersion().
+        stateAndVersion.store(
+            updateStateAndIncrementVersion(stateAndVersion.load() & ~DIRTY_MASK, EVICTED),
             std::memory_order_release);
     }
 
